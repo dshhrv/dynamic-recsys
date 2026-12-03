@@ -26,13 +26,15 @@ class EmbeddingModule(nn.Module):
         self.use_edge_features = use_edge_features
 
     def compute_embedding(self, memory, source_nodes, timestamps, n_layers,
-                          n_neighbors=20, time_diffs=None, use_time_proj=True):
+                          n_neighbors=20, time_diffs=None, use_time_proj=True,
+                          neighbor_plan=None):
         return NotImplemented
 
 
 class IdentityEmbedding(EmbeddingModule):
     def compute_embedding(self, memory, source_nodes, timestamps, n_layers,
-                          n_neighbors=20, time_diffs=None, use_time_proj=True):
+                          n_neighbors=20, time_diffs=None, use_time_proj=True,
+                          neighbor_plan=None):
         return memory[source_nodes, :]
 
 
@@ -59,7 +61,8 @@ class TimeEmbedding(EmbeddingModule):
         self.embedding_layer = NormalLinear(1, self.n_node_features)
 
     def compute_embedding(self, memory, source_nodes, timestamps, n_layers,
-                          n_neighbors=20, time_diffs=None, use_time_proj=True):
+                          n_neighbors=20, time_diffs=None, use_time_proj=True,
+                          neighbor_plan=None):
         time_proj = self.embedding_layer(time_diffs.unsqueeze(1))
         source_embeddings = memory[source_nodes, :] * (1 + time_proj)
         return source_embeddings
@@ -80,8 +83,24 @@ class GraphEmbedding(EmbeddingModule):
         self.use_memory = use_memory
         self.device = device
 
+    def prepare_neighbor_plan(self, source_nodes, timestamps, n_layers, n_neighbors):
+        if n_layers == 0:
+            return None
+        source_plan = self.prepare_neighbor_plan(
+            source_nodes, timestamps, n_layers - 1, n_neighbors
+        )
+        neighbors, edge_idxs, edge_times = self.neighbor_finder.get_temporal_neighbor(
+            source_nodes, timestamps, n_neighbors=n_neighbors
+        )
+        neighbor_plan = self.prepare_neighbor_plan(
+            neighbors.flatten(), np.repeat(timestamps, max(n_neighbors, 1)),
+            n_layers - 1, n_neighbors,
+        )
+        return (source_plan, neighbors, edge_idxs, edge_times, neighbor_plan)
+
     def compute_embedding(self, memory, source_nodes, timestamps, n_layers,
-                          n_neighbors=20, time_diffs=None, use_time_proj=True):
+                          n_neighbors=20, time_diffs=None, use_time_proj=True,
+                          neighbor_plan=None):
         assert (n_layers >= 0)
 
         source_nodes_torch = torch.from_numpy(source_nodes).long().to(self.device)
@@ -99,21 +118,26 @@ class GraphEmbedding(EmbeddingModule):
         source_node_features = self.node_features[source_nodes_torch, :]
 
         if self.use_memory:
-            source_node_features = memory[source_nodes, :] + source_node_features
+            # source_node_features = memory[source_nodes, :] + source_node_features
+            source_node_features = memory[source_nodes, :]
 
         if n_layers == 0:
             return source_node_features
         else:
             source_node_conv_embeddings = self.compute_embedding(
                 memory, source_nodes, timestamps,
-                n_layers=n_layers - 1, n_neighbors=n_neighbors
+                n_layers=n_layers - 1, n_neighbors=n_neighbors,
+                neighbor_plan=None if neighbor_plan is None else neighbor_plan[0],
             )
 
-            neighbors, edge_idxs, edge_times = (
-                self.neighbor_finder.get_temporal_neighbor(
-                    source_nodes, timestamps, n_neighbors=n_neighbors
+            if neighbor_plan is None:
+                neighbors, edge_idxs, edge_times = (
+                    self.neighbor_finder.get_temporal_neighbor(
+                        source_nodes, timestamps, n_neighbors=n_neighbors
+                    )
                 )
-            )
+            else:
+                _, neighbors, edge_idxs, edge_times, _ = neighbor_plan
 
             neighbors_torch = torch.from_numpy(neighbors).long().to(self.device)
             edge_deltas = timestamps[:, np.newaxis] - edge_times
@@ -121,8 +145,11 @@ class GraphEmbedding(EmbeddingModule):
 
             neighbors_flat = neighbors.flatten()
             neighbor_embeddings = self.compute_embedding(
-                memory, neighbors_flat, np.repeat(timestamps, n_neighbors),
-                n_layers=n_layers - 1, n_neighbors=n_neighbors
+                # Legacy zero-neighbor repeat produced a mismatched empty array:
+                # memory, neighbors_flat, np.repeat(timestamps, n_neighbors),
+                memory, neighbors_flat, np.repeat(timestamps, max(n_neighbors, 1)),
+                n_layers=n_layers - 1, n_neighbors=n_neighbors,
+                neighbor_plan=None if neighbor_plan is None else neighbor_plan[4],
             )
 
             effective_n_neighbors = n_neighbors if n_neighbors > 0 else 1

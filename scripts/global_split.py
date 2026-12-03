@@ -16,7 +16,6 @@ def split_by_time(data, user_col, timestamp_col, quantile):
 
 
 def split_validation_by_user(train, user_col, validation_size, random_state):
-    """Fixed number of users in validation"""
     if validation_size is None:
         raise ValueError(
             "You must specify validation_size parameter for by_user splitting"

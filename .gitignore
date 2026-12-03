@@ -29,7 +29,7 @@ venv/
 env/
 ENV/
 
-
+backups/
 configs/*
 !configs/model/
 !configs/dataset/

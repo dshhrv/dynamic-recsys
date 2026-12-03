@@ -18,8 +18,6 @@ class RecSysDataset(Dataset):
                  merge_train_val: bool,
                  holdout_filename: str = "",
                  shuffle_timestamps: bool = False):
-        assert split in ["train", "val", "test"], "Split must be one of 'train', 'val', or 'test'."
-        assert not (merge_train_val and split == "val"), "You cannot use validation split when merging train and val sets."
         self._split = split
         self._merge_train_val = merge_train_val
         self.name = name
@@ -80,7 +78,6 @@ class RecSysDataset(Dataset):
         df = df[df['timestamp'] < df['holdout_ts']]
         df = df.sort_values(['timestamp'])
         self._df = df.reset_index(drop=True)
-        # delete users with no history
         users_with_history = self._df['user_id'].unique()
         self._holdout_df = self._holdout_df[
             self._holdout_df['user_id'].isin(users_with_history)
@@ -120,11 +117,9 @@ class RecSysDataset(Dataset):
         )
 
     def get_holdout_array(self) -> np.ndarray:
-        assert self._split in ["val", "test"], "Holdout array can only be created for validation or test data."
         return self._holdout
 
     def get_holdout_users(self) -> np.ndarray:
-        assert self._split in ["val", "test"], "Holdout items can only be retrieved for validation or test data."
         return self._holdout_df['user_id'].values
 
     def __len__(self):

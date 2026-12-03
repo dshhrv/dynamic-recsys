@@ -27,8 +27,18 @@ logger = create_logger(name=__name__)
             config_path="configs", 
             config_name="default")
 def main(cfg):
-    if cfg.get("test_only", False):
-        test_metrics = run_train(cfg, test_mode=True)
+    test_only = bool(cfg.get("test_only", False))
+    refit_and_test = bool(cfg.get("refit_and_test", False))
+    if test_only and refit_and_test:
+        raise ValueError("Choose either test_only or refit_and_test, not both.")
+    if test_only:
+        if not cfg.get("load_checkpoint_path"):
+            raise ValueError("test_only requires load_checkpoint_path.")
+        if cfg.model.name != "tgn":
+            raise ValueError("test_only checkpoint loading is currently supported for TGN only.")
+
+    if test_only or refit_and_test:
+        test_metrics = run_train(cfg, test_mode=True, skip_fit=test_only)
         output_dir = Path(HydraConfig.get().runtime.output_dir)
         save_metrics(test_metrics, output_dir)
         return
@@ -46,7 +56,7 @@ def main(cfg):
     save_metrics(metrics, output_dir)
 
 
-def run_train(cfg, verbose: bool = True, test_mode: bool = False):
+def run_train(cfg, verbose: bool = True, test_mode: bool = False, skip_fit: bool = False):
     fix_random_seed(cfg.get("seed", 42))
     num_seeds = 10
 
@@ -85,7 +95,7 @@ def run_train(cfg, verbose: bool = True, test_mode: bool = False):
     ])
     
     if verbose:
-        logger.info(f"Start training...\n")
+        logger.info("Load checkpoint for testing...\n" if skip_fit else "Start training...\n")
 
     if not test_mode:
         fit_parameters = inspect.signature(model.fit).parameters
@@ -103,7 +113,30 @@ def run_train(cfg, verbose: bool = True, test_mode: bool = False):
             fit_kwargs["resume_epoch"] = resume_epoch
         model.fit(train_dataset, eval_dataset, **fit_kwargs)
     else:
-        model.fit(train_dataset, None)
+        if skip_fit:
+            fit_parameters = inspect.signature(model.fit).parameters
+            if not {"checkpoint_path", "resume_epoch"}.issubset(fit_parameters):
+                raise ValueError("Model does not support loading a checkpoint for testing.")
+            load_path = Path(cfg.load_checkpoint_path).expanduser().resolve()
+            if not load_path.is_file():
+                raise FileNotFoundError(f"Model checkpoint not found: {load_path}")
+            # TGN.fit() loads weights for a nonzero resume_epoch. Setting it to
+            # n_epochs initializes the model but skips every training epoch.
+            model.fit(
+                train_dataset,
+                None,
+                checkpoint_path=str(load_path),
+                resume_epoch=int(cfg.model.n_epochs),
+            )
+        else:
+            fit_parameters = inspect.signature(model.fit).parameters
+            fit_kwargs = {}
+            if {"checkpoint_path", "resume_epoch"}.issubset(fit_parameters):
+                checkpoint_name = re.sub(r"\s+", "", str(cfg.get("checkpoint_name", "weights")))
+                checkpoint_path = Path(HydraConfig.get().runtime.output_dir) / f"{checkpoint_name}.pt"
+                fit_kwargs["checkpoint_path"] = str(checkpoint_path)
+                fit_kwargs["resume_epoch"] = max(0, int(cfg.get("num", 0)))
+            model.fit(train_dataset, None, **fit_kwargs)
 
     output_dir = Path(HydraConfig.get().runtime.output_dir)
     fit_parameters = inspect.signature(model.fit).parameters
@@ -111,7 +144,7 @@ def run_train(cfg, verbose: bool = True, test_mode: bool = False):
         torch.save(model.model.state_dict(), output_dir / f"{cfg.model.name}_weights.pt")
     
     if verbose:
-        logger.info(f"Training completed.\n")
+        logger.info("Model ready for testing.\n" if skip_fit else "Training completed.\n")
 
     if not test_mode:
         predictions = model.predict(eval_dataset, top_n=cfg.max_top_n)

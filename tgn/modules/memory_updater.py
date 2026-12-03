@@ -15,6 +15,28 @@ class SequenceMemoryUpdater(MemoryUpdater):
         self.message_dimension = message_dimension
         self.device = device
 
+    def get_message_input(self, unique_node_ids, unique_messages):
+        return unique_messages
+
+    def update_state(self, state, unique_node_ids, unique_messages, timestamps):
+        if len(unique_node_ids) == 0:
+            return state
+        indices = torch.as_tensor(
+            unique_node_ids, dtype=torch.long, device=state.memory.device
+        )
+        timestamps = timestamps.to(state.last_update)
+        assert (state.last_update[indices] <= timestamps).all().item(), \
+            "Trying to update memory to time in the past"
+        values = self.memory_updater(
+            self.get_message_input(unique_node_ids, unique_messages),
+            state.memory[indices],
+        )
+        return state._replace(
+            memory=state.memory.index_copy(0, indices, values),
+            last_update=state.last_update.index_copy(0, indices, timestamps),
+            initialized=state.initialized.index_fill(0, indices, True),
+        )
+
     def update_memory(self, unique_node_ids, unique_messages, timestamps):
         if len(unique_node_ids) <= 0:
             return
@@ -26,7 +48,10 @@ class SequenceMemoryUpdater(MemoryUpdater):
         with torch.no_grad():
             self.memory.last_update[unique_node_ids] = timestamps
 
-        updated_memory = self.memory_updater(unique_messages, memory)
+        # updated_memory = self.memory_updater(unique_messages, memory)
+        updated_memory = self.memory_updater(
+            self.get_message_input(unique_node_ids, unique_messages), memory
+        )
         self.memory.set_memory(unique_node_ids, updated_memory)
 
     def get_updated_memory(self, unique_node_ids, unique_messages, timestamps):
@@ -40,12 +65,11 @@ class SequenceMemoryUpdater(MemoryUpdater):
         assert (last_updates <= timestamps).all().item(), \
             "Trying to update memory to time in the past"
 
-        # Build a differentiable preview of the GRU update.  The persistent
-        # memory itself remains a non-gradient state buffer.
         updated_memory = self.memory.get_all_memory().clone()
         current_mem = updated_memory[unique_node_ids]
         updated_memory[unique_node_ids] = self.memory_updater(
-            unique_messages, current_mem
+            # unique_messages, current_mem
+            self.get_message_input(unique_node_ids, unique_messages), current_mem
         )
 
         updated_last_update = self.memory.last_update.detach().clone()
@@ -59,9 +83,24 @@ class GRUMemoryUpdater(SequenceMemoryUpdater):
         super(GRUMemoryUpdater, self).__init__(
             memory, message_dimension, memory_dimension, device
         )
-        self.memory_updater = nn.GRUCell(
-            input_size=message_dimension,
-            hidden_size=memory_dimension
+        if self.memory.use_window:
+            self.memory_updater = nn.GRUCell(
+                input_size=message_dimension,
+                hidden_size=memory_dimension
+            )
+        else:
+            self.memory_updater = nn.GRUCell(
+                # input_size=message_dimension,
+                input_size=message_dimension + memory_dimension,
+                hidden_size=memory_dimension
+            )
+
+    def get_message_input(self, unique_node_ids, unique_messages):
+        if self.memory.use_window:
+            return unique_messages
+        node_idxs = self.memory._node_indices(unique_node_ids)
+        return torch.cat(
+            [unique_messages, self.memory.initial_memory[node_idxs]], dim=-1
         )
 
 

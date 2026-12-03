@@ -127,7 +127,6 @@ def find_config_file(directory: Path) -> Optional[Path]:
 
 
 def count_trials_from_log(directory: Path) -> int:
-    """Count unique trial IDs from Optuna log file."""
     log_candidates = sorted(directory.glob("*.log"))
     if not log_candidates:
         return 0
@@ -152,7 +151,6 @@ def count_trials_from_log(directory: Path) -> int:
 
 
 def extract_dataset_model(config: Dict) -> Tuple[Optional[str], Optional[str]]:
-    """Extract dataset name and model name from config."""
     dataset_cfg = config.get("dataset") or {}
     model_cfg = config.get("model") or {}
 
@@ -166,7 +164,6 @@ def extract_dataset_model(config: Dict) -> Tuple[Optional[str], Optional[str]]:
 
 
 def process_directory(directory: Path) -> Optional[Dict[str, object]]:
-    """Process a single experiment directory and extract metrics if completed."""
     best_trial_path = directory / "best_trial.yaml"
     if not best_trial_path.is_file():
         return None
@@ -218,7 +215,6 @@ def iter_experiment_dirs(root: Path, nested_algorithms: bool) -> Iterable[Path]:
 
 
 def collect_best_trials(root: Path, nested_algorithms: bool = False) -> pd.DataFrame:
-    """Collect all best trials from completed experiments."""
     rows: List[Dict[str, object]] = []
     for entry in iter_experiment_dirs(root, nested_algorithms):
         row = process_directory(entry)
@@ -332,7 +328,6 @@ def format_human_excel(path: Path, sheet_name: str = "Sheet1") -> None:
 
 
 def collect_log_metrics(root: Path, nested_algorithms: bool = False) -> pd.DataFrame:
-    """Collect per-trial metrics and params from Optuna log files."""
     rows: List[Dict[str, object]] = []
 
     for entry in iter_experiment_dirs(root, nested_algorithms):

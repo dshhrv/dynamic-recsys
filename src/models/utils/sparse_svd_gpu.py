@@ -12,8 +12,6 @@ def gpu_sparse_svd(
     import cupyx.scipy.sparse as csp
     from cupyx.scipy.sparse.linalg import svds
 
-    if not sp.issparse(A_scipy):
-        raise TypeError("A_scipy must be a scipy sparse matrix")
 
     A_gpu = csp.csr_matrix(A_scipy, dtype=dtype)
 

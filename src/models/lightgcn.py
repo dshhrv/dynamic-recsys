@@ -198,12 +198,6 @@ class LightGCN(BaseModel):
         torch.manual_seed(self.seed)
         np.random.seed(self.seed)
 
-        if self.rank <= 0:
-            raise ValueError("rank must be positive")
-        if self.learning_rate <= 0:
-            raise ValueError("learning_rate must be positive")
-        if self.n_negatives <= 0:
-            raise ValueError("n_negatives must be positive")
 
         self.n_users = int(train_dataset.n_users)
         self.n_items = int(train_dataset.n_items)
@@ -620,8 +614,6 @@ class LightGCN(BaseModel):
         return float(val_metric)
 
     def predict(self, dataset, top_n=10):
-        if self.model is None or self.edge_index is None:
-            raise ValueError("Model must be trained")
 
         self.model.eval()
 

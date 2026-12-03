@@ -23,12 +23,6 @@ class _Summary:
 
 
 class ClearMLRun:
-    """Minimal experiment run interface backed by a ClearML Task.
-
-    Metric names are used verbatim as ClearML plot titles. Each title has one
-    series named ``value`` so keys such as ``val/ndcg@20`` remain unchanged in
-    the ClearML UI.
-    """
 
     def __init__(self, task: Task) -> None:
         self.task = task
@@ -113,7 +107,6 @@ _current_run: ClearMLRun | None = None
 
 
 def current_run() -> ClearMLRun | None:
-    """Return the active ClearML run, including a Task initialized elsewhere."""
     global _current_run
 
     if _current_run is not None and not _current_run._finished:
@@ -132,7 +125,6 @@ def init_run(
     name: str,
     config: Mapping[str, Any] | None = None,
 ) -> ClearMLRun:
-    """Create a fresh ClearML Task and attach the experiment configuration."""
     global _current_run
 
     active = current_run()

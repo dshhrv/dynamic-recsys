@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Generate SLURM sbatch script for re-running incomplete experiments."""
 from pathlib import Path
 from typing import Dict, List, Tuple
 import json
@@ -7,7 +6,6 @@ import click
 
 
 def count_trials_from_log(log_path: Path) -> int:
-    """Count unique trial IDs from Optuna log file."""
     trial_ids = set()
     try:
         with log_path.open("r") as f:
@@ -59,7 +57,6 @@ def load_datasets_from_metadata(metadata_path: Path) -> List[str]:
 
 
 def find_incomplete_experiments(optuna_dir: Path) -> List[Tuple[str, int, str, str]]:
-    """Find all incomplete experiments and extract model/dataset."""
     incomplete = []
     
     for exp_dir in sorted(optuna_dir.glob("*_*")):
@@ -94,7 +91,6 @@ def generate_sbatch_script(
     n_jobs: int = 1,
     multivariate: bool = False,
 ) -> None:
-    """Generate sbatch script for incomplete experiments using dataset_idx."""
 
     sbatch_dir = Path("sbatch/incomplete")
     sbatch_dir.mkdir(parents=True, exist_ok=True)
@@ -190,7 +186,6 @@ def generate_sbatch_script(
     help="Enable multivariate TPE sampler",
 )
 def main(num_trials: int, n_startup_trials: int, n_jobs: int, multivariate: bool):
-    """Generate sbatch scripts for incomplete experiments."""
     optuna_dir = Path("optuna_outputs")
     metadata_path = Path("data") / "metadata.json"
     datasets = load_datasets_from_metadata(metadata_path)

@@ -97,7 +97,7 @@ class SASRecBackBone(nn.Module):
         self.pos_emb = nn.Embedding(maxlen, hidden_units)
         self.emb_dropout = nn.Dropout(p=dropout_rate)
 
-        self.attention_layernorms = nn.ModuleList() # to be Q for self-attention
+        self.attention_layernorms = nn.ModuleList()
         self.attention_layers = nn.ModuleList()
         self.forward_layernorms = nn.ModuleList()
         self.forward_layers = nn.ModuleList()
@@ -125,7 +125,7 @@ class SASRecBackBone(nn.Module):
             try:
                 torch.nn.init.xavier_uniform_(param.data)
             except:
-                pass # just ignore those failed init layers
+                pass
 
     def log2feats(self, log_seqs):
         device = log_seqs.device
@@ -137,9 +137,9 @@ class SASRecBackBone(nn.Module):
 
         timeline_mask = log_seqs == self.pad_token
 
-        seqs *= ~timeline_mask.unsqueeze(-1) # broadcast in last dim
+        seqs *= ~timeline_mask.unsqueeze(-1)
 
-        tl = seqs.shape[1] # time dim len for enforce causality
+        tl = seqs.shape[1]
         attention_mask = ~torch.tril(torch.full((tl, tl), True, device=device))
 
         for i in range(len(self.attention_layers)):
@@ -156,7 +156,7 @@ class SASRecBackBone(nn.Module):
             seqs = self.forward_layers[i](seqs)
             seqs *=  ~timeline_mask.unsqueeze(-1)
 
-        log_feats = self.last_layernorm(seqs) # (U, T, C) -> (U, -1, C)
+        log_feats = self.last_layernorm(seqs)
 
         return log_feats
 
@@ -173,7 +173,7 @@ class SASRecBackBone(nn.Module):
     def score(self, seq):
 
         log_feats = self.log2feats(seq)
-        final_feat = log_feats[:, -1, :] # only use last QKV classifier
+        final_feat = log_feats[:, -1, :]
 
         item_embs = self.item_emb.weight
         logits = item_embs.matmul(final_feat.unsqueeze(-1)).squeeze(-1)
@@ -281,9 +281,6 @@ class SASRecModel(BaseModel):
         checkpoint_path=None,
         resume_epoch=0,
     ):
-        """
-        Fit the model to the dataset.
-        """
 
         self._post_init(
             train_dataset,
@@ -441,6 +438,7 @@ class SASRecModel(BaseModel):
             logits = self.model.score(
                 seq=batch["pos"].to(self.device),
             )
+            logits[:, self.model.pad_token] = -torch.inf
 
             if self.filter_seen:
                 for i in range(len(batch["seen_history"])):

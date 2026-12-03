@@ -2,17 +2,6 @@ from typing import Union
 import torch
 
 def collate_fn(dataset_items: list[dict]) -> dict[Union[torch.Tensor, list]]:
-    """
-    Collate and pad fields in the dataset items.
-    Converts individual items into a batch.
-
-    Args:
-        dataset_items (list[dict]): list of objects from
-            dataset.__getitem__.
-    Returns:
-        result_batch (dict[Union[Tensor, list]]): dict, containing batch-version
-            of the tensors.
-    """
 
     result_batch = {
         "history": torch.nn.utils.rnn.pad_sequence(
