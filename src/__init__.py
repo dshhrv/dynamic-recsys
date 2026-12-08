@@ -14,11 +14,6 @@ from .metrics import (
     Summarizer,
 )
 
-from .models import (
-    PopularRandom,
-    UltraGCN
-)
-
 __all__ = [
     "BaseMetric",
     "BaseModel",
@@ -27,6 +22,4 @@ __all__ = [
     "NDCGMetric",
     "RecallMetric",
     "Summarizer",
-    "PopularRandom",
-    "UltraGCN",
 ]
