@@ -37,6 +37,9 @@ configs/*
 !configs/tgn.yaml
 !configs/sasrec.yaml
 !configs/lightgcn.yaml
+!configs/graphmixer.yaml
+!configs/metrics/
+!configs/metrics/base.yaml
 
 configs/model/*
 !configs/model/tgn.yaml
