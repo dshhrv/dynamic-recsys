@@ -35,6 +35,7 @@ class GraphMixerModel(BaseModel):
                 eval_item_batch_size=1024,
                 num_candidates=128,
                 amp=False,
+                patience=5,
                 ):
         super().__init__(name)
         self.time_feat_dim = time_feat_dim
@@ -54,6 +55,7 @@ class GraphMixerModel(BaseModel):
         self.num_channels = num_channels
         self.num_candidates = num_candidates
         self.amp = bool(amp)
+        self.patience = max(1, int(patience))
         if device == "cuda" and not torch.cuda.is_available():
             device = "cpu"
         elif device == "mps" and not torch.backends.mps.is_available():
@@ -97,6 +99,9 @@ class GraphMixerModel(BaseModel):
         resume_epoch=0,
     ):
         self._evaluation_cache.clear()
+        self.best_epoch = self.num_epochs
+        self.best_val_ndcg = -np.inf
+        self.best_state_dict = None
         run = current_run()
         created_run = run is None
 
@@ -123,6 +128,7 @@ class GraphMixerModel(BaseModel):
                     "device": str(self.device),
                     "seed": self.seed,
                     "amp": self.amp_enabled,
+                    "patience": self.patience,
                 },
             )
         torch.manual_seed(self.seed)
@@ -193,9 +199,10 @@ class GraphMixerModel(BaseModel):
         )
         num_interactions = self.train_data.num_interactions
         indices = np.arange(num_interactions)
+        patience_counter = 0
 
         for epoch in range(resume_epoch, self.num_epochs):
-            seen_items_mask = np.zeros((self.n_users + 1, self.n_items), dtype=bool)
+            seen_items_mask = None if allow_repeats else np.zeros((self.n_users + 1, self.n_items), dtype=bool)
             self.model.train()
             self.rng.shuffle(indices)
             epoch_loss_sum = torch.zeros((), device=self.device)
@@ -251,6 +258,10 @@ class GraphMixerModel(BaseModel):
                     self.best_val_ndcg = val_ndcg
                     self.best_epoch = epoch + 1
                     self.best_state_dict = {k: v.detach().cpu().clone() for k, v in self.model.state_dict().items()}
+                    patience_counter = 0
+                else:
+                    patience_counter += 1
+                log_dict["val/patience"] = patience_counter
 
                 self.model.set_neighbor_sampler(self.train_neighbor_sampler)
                 self.model.edge_raw_features = self.train_edge_raw_features
@@ -260,6 +271,8 @@ class GraphMixerModel(BaseModel):
             if checkpoint_path is not None:
                 save_weights(self.model, checkpoint_path)
             print(f"Epoch {epoch + 1}/{self.num_epochs}, loss={mean_train_loss:.4f}")
+            if val_dataset is not None and metrics is not None and patience_counter >= self.patience:
+                break
         if val_dataset is not None and self.best_state_dict is not None:
             self.model.load_state_dict(self.best_state_dict)
 
@@ -270,13 +283,13 @@ class GraphMixerModel(BaseModel):
 
 
     @torch.no_grad()
-    def predict(self, dataset, top_n, split=None):
+    def predict(self, dataset, top_n, split=None, prediction_cache=None):
         self.model.eval()
         if split is None:
             split = "validation" if dataset._split == "val" else dataset._split
         predictions = np.zeros((dataset.n_users, top_n), dtype=np.int64)
         targets = dataset._holdout_df[["user_id", "timestamp"]]
-        cache_key = (id(dataset), dataset._split)
+        cache_key = ("test", dataset.name) if dataset._split == "test" else (id(dataset), dataset._split)
         cached = self._evaluation_cache.get(cache_key)
         if cached is None:
             if dataset._split == "val":
@@ -301,7 +314,8 @@ class GraphMixerModel(BaseModel):
                                                         sample_neighbor_strategy="recent",
                                                         seed=self.seed,
                                                         preserve_timestamp_precision=dataset.name == "LastFM",
-                                                        max_node_id=self.n_users + self.n_items)
+                                                        max_node_id=self.n_users + self.n_items,
+                                                        cache_max_bytes=64 * 1024 * 1024 if dataset._split == "val" else 0)
             self.model.set_neighbor_sampler(eval_neighbor_sampler)
             history_edge_features = np.zeros((len(history_graph) + 1, self.edge_feat_dim), dtype=np.float32)
             history_edge_features[1:, 0] = 1.0
@@ -326,6 +340,10 @@ class GraphMixerModel(BaseModel):
         for row in tqdm(targets.itertuples(index=False), total=len(targets), desc=f"Predict {split}"):
             user_id = int(row.user_id)
             target_time = float(row.timestamp)
+            prediction_key = (user_id, target_time)
+            if prediction_cache is not None and prediction_key in prediction_cache:
+                predictions[user_id] = prediction_cache[prediction_key]
+                continue
             user_node = np.array([user_id + 1], dtype=np.int64)
             user_time = np.array([target_time], dtype=np.float64)
 
@@ -343,8 +361,18 @@ class GraphMixerModel(BaseModel):
                 user_times, user_items = history_by_user[user_id]
                 seen_items = user_items[:np.searchsorted(user_times, target_time, side="left")]
                 scores[torch.as_tensor(seen_items, dtype=torch.long, device=self.device)] = -torch.inf
-            predictions[user_id] = torch.topk(scores, k=top_n).indices.cpu().numpy()
+            top_items = torch.topk(scores, k=top_n).indices.cpu().numpy()
+            predictions[user_id] = top_items
+            if prediction_cache is not None:
+                prediction_cache[prediction_key] = top_items
         return predictions
+
+    def predict_many_test_holdouts(self, datasets, top_n):
+        prediction_cache = {}
+        return [
+            self.predict(dataset, top_n, prediction_cache=prediction_cache)
+            for dataset in datasets
+        ]
 
     def load_checkpoint(self, path):
         return super().load_checkpoint(path)

@@ -1,4 +1,6 @@
 import random
+import hashlib
+from collections import OrderedDict
 
 import numpy as np
 import torch
@@ -27,28 +29,15 @@ def _recent_neighbors(offsets, ids, edges, times, node_ids, query_times, width, 
 
 
 @njit(parallel=True)
-def _window_counts(offsets, ids, times, node_ids, query_times, time_gap):
-    counts = np.zeros(len(node_ids), dtype=np.int64)
+def _window_bounds(offsets, times, node_ids, query_times, time_gap):
+    left = np.empty(len(node_ids), dtype=np.int64)
+    right = np.empty(len(node_ids), dtype=np.int64)
     for row in prange(len(node_ids)):
         start = offsets[node_ids[row]]
         end = offsets[node_ids[row] + 1]
-        left = start + np.searchsorted(times[start:end], query_times[row] - time_gap, side="right")
-        right = start + np.searchsorted(times[start:end], query_times[row], side="left")
-        counts[row] = len(np.unique(ids[left:right]))
-    return counts
-
-
-@njit(parallel=True)
-def _window_neighbors(offsets, ids, times, node_ids, query_times, time_gap, output_offsets, output_ids, owners):
-    for row in prange(len(node_ids)):
-        start = offsets[node_ids[row]]
-        end = offsets[node_ids[row] + 1]
-        left = start + np.searchsorted(times[start:end], query_times[row] - time_gap, side="right")
-        right = start + np.searchsorted(times[start:end], query_times[row], side="left")
-        unique_ids = np.unique(ids[left:right])
-        for col in range(len(unique_ids)):
-            output_ids[output_offsets[row] + col] = unique_ids[col]
-            owners[output_offsets[row] + col] = row
+        left[row] = start + np.searchsorted(times[start:end], query_times[row] - time_gap, side="right")
+        right[row] = start + np.searchsorted(times[start:end], query_times[row], side="left")
+    return left, right
 
 
 def set_random_seed(seed: int = 0):
@@ -119,9 +108,13 @@ class NeighborSampler:
         time_scaling_factor: float = 0.0,
         seed: int = None,
         preserve_timestamp_precision: bool = False,
+        cache_max_bytes: int = 0,
     ):
         self.sample_neighbor_strategy = sample_neighbor_strategy
         self.seed = seed
+        self.cache_max_bytes = cache_max_bytes
+        self._query_cache = OrderedDict()
+        self._query_cache_bytes = 0
         self.timestamp_dtype = np.float64 if preserve_timestamp_precision else np.float32
 
         self.nodes_neighbor_ids = []
@@ -162,21 +155,52 @@ class NeighborSampler:
         if self.seed is not None:
             self.random_state = np.random.RandomState(self.seed)
 
+    def _cached_query(self, name, node_ids, query_times, parameter, compute):
+        if not self.cache_max_bytes or self.sample_neighbor_strategy != "recent":
+            return compute()
+        digest = hashlib.blake2b(digest_size=16)
+        digest.update(np.asarray(node_ids, dtype=np.int64).tobytes())
+        digest.update(np.asarray(query_times, dtype=np.float64).tobytes())
+        key = (name, len(node_ids), parameter, digest.digest())
+        if key in self._query_cache:
+            self._query_cache.move_to_end(key)
+            return self._query_cache[key]
+        result = compute()
+        size = sum(array.nbytes for array in result)
+        if size <= self.cache_max_bytes:
+            while self._query_cache and self._query_cache_bytes + size > self.cache_max_bytes:
+                _, old = self._query_cache.popitem(last=False)
+                self._query_cache_bytes -= sum(array.nbytes for array in old)
+            self._query_cache[key] = result
+            self._query_cache_bytes += size
+        return result
+
     def get_neighbors_in_time_window(self, node_ids: np.ndarray, node_interact_times: np.ndarray, time_gap: float):
-        counts = _window_counts(
-            self.offsets, self.csr_neighbor_ids, self.csr_times,
-            node_ids, node_interact_times, time_gap,
+        return self._cached_query(
+            "window", node_ids, node_interact_times, time_gap,
+            lambda: self._get_neighbors_in_time_window(node_ids, node_interact_times, time_gap),
         )
-        offsets = np.empty(len(node_ids) + 1, dtype=np.int64)
-        offsets[0] = 0
-        np.cumsum(counts, out=offsets[1:])
-        ids = np.empty(offsets[-1], dtype=np.int64)
-        owners = np.empty(offsets[-1], dtype=np.int64)
-        _window_neighbors(
-            self.offsets, self.csr_neighbor_ids, self.csr_times,
-            node_ids, node_interact_times, time_gap, offsets, ids, owners,
+
+    def _get_neighbors_in_time_window(self, node_ids, node_interact_times, time_gap):
+        node_ids, node_interact_times, inverse = self._unique_queries(node_ids, node_interact_times)
+        left, right = _window_bounds(
+            self.offsets, self.csr_times, node_ids, node_interact_times, time_gap,
         )
+        unique_rows = [np.unique(self.csr_neighbor_ids[a:b]) for a, b in zip(left, right)]
+        if inverse is not None:
+            unique_rows = [unique_rows[i] for i in inverse]
+        counts = np.fromiter((len(row) for row in unique_rows), dtype=np.int64, count=len(unique_rows))
+        ids = np.concatenate(unique_rows) if unique_rows else np.empty(0, dtype=np.int64)
+        owners = np.repeat(np.arange(len(counts), dtype=np.int64), counts)
         return ids, owners, counts
+
+    @staticmethod
+    def _unique_queries(node_ids, query_times):
+        pairs = np.rec.fromarrays([node_ids, query_times], names="node,time")
+        unique, first, inverse = np.unique(pairs, return_index=True, return_inverse=True)
+        if len(first) == len(node_ids):
+            return node_ids, query_times, None
+        return node_ids[first], query_times[first], inverse
     
     def compute_sampled_probabilities(self, node_neighbor_times: np.ndarray):
         if len(node_neighbor_times) == 0:
@@ -222,16 +246,25 @@ class NeighborSampler:
         node_interact_times: np.ndarray,
         num_neighbors: int = 20,
     ):
+        return self._cached_query(
+            "historical", node_ids, node_interact_times, num_neighbors,
+            lambda: self._get_historical_neighbors(node_ids, node_interact_times, num_neighbors),
+        )
+
+    def _get_historical_neighbors(self, node_ids, node_interact_times, num_neighbors):
         assert num_neighbors > 0, (
             "Number of sampled neighbors for each node should be greater than 0!"
         )
 
         if self.sample_neighbor_strategy == "recent":
-            times = np.zeros((len(node_ids), num_neighbors), dtype=self.timestamp_dtype)
+            unique_nodes, unique_times, inverse = self._unique_queries(node_ids, node_interact_times)
+            times = np.zeros((len(unique_nodes), num_neighbors), dtype=self.timestamp_dtype)
             ids, edges = _recent_neighbors(
                 self.offsets, self.csr_neighbor_ids, self.csr_edge_ids,
-                self.csr_times, node_ids, node_interact_times, num_neighbors, times,
+                self.csr_times, unique_nodes, unique_times, num_neighbors, times,
             )
+            if inverse is not None:
+                return ids[inverse], edges[inverse], times[inverse]
             return ids, edges, times
 
         nodes_neighbor_ids = np.zeros(
@@ -398,6 +431,7 @@ def get_neighbor_sampler(
     seed: int = None,
     preserve_timestamp_precision: bool = False,
     max_node_id: int = None,
+    cache_max_bytes: int = 0,
 ):
     observed_max_node_id = max(data.src_node_ids.max(), data.dst_node_ids.max())
     max_node_id = max(observed_max_node_id, max_node_id or 0)
@@ -422,6 +456,7 @@ def get_neighbor_sampler(
         time_scaling_factor=time_scaling_factor,
         seed=seed,
         preserve_timestamp_precision=preserve_timestamp_precision,
+        cache_max_bytes=cache_max_bytes,
     )
 
 
