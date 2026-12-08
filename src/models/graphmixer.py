@@ -34,6 +34,7 @@ class GraphMixerModel(BaseModel):
                 num_channels=64,
                 eval_item_batch_size=1024,
                 num_candidates=128,
+                amp=False,
                 ):
         super().__init__(name)
         self.time_feat_dim = time_feat_dim
@@ -52,11 +53,15 @@ class GraphMixerModel(BaseModel):
         self.edge_feat_dim = edge_feat_dim
         self.num_channels = num_channels
         self.num_candidates = num_candidates
+        self.amp = bool(amp)
         if device == "cuda" and not torch.cuda.is_available():
             device = "cpu"
         elif device == "mps" and not torch.backends.mps.is_available():
             device = "cpu"
         self.device = torch.device(device)
+        self.amp_enabled = self.amp and self.device.type == "cuda"
+        self.scaler = torch.amp.GradScaler("cuda", enabled=self.amp_enabled)
+        self._evaluation_cache = {}
         self.model = None
         self.optimizer = None
         self.n_users = 0
@@ -91,6 +96,7 @@ class GraphMixerModel(BaseModel):
         checkpoint_path=None,
         resume_epoch=0,
     ):
+        self._evaluation_cache.clear()
         run = current_run()
         created_run = run is None
 
@@ -116,6 +122,7 @@ class GraphMixerModel(BaseModel):
                     "num_candidates": self.num_candidates,
                     "device": str(self.device),
                     "seed": self.seed,
+                    "amp": self.amp_enabled,
                 },
             )
         torch.manual_seed(self.seed)
@@ -180,7 +187,10 @@ class GraphMixerModel(BaseModel):
             self.model.load_state_dict(weights)
         self.train_edge_raw_features = self.model.edge_raw_features.clone()
 
-        self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=self.learning_rate, weight_decay=1e-2)
+        self.optimizer = torch.optim.AdamW(
+            self.model.parameters(), lr=self.learning_rate, weight_decay=1e-2,
+            fused=self.device.type == "cuda",
+        )
         num_interactions = self.train_data.num_interactions
         indices = np.arange(num_interactions)
 
@@ -188,7 +198,8 @@ class GraphMixerModel(BaseModel):
             seen_items_mask = np.zeros((self.n_users + 1, self.n_items), dtype=bool)
             self.model.train()
             self.rng.shuffle(indices)
-            epoch_losses = []
+            epoch_loss_sum = torch.zeros((), device=self.device)
+            epoch_batches = 0
             for start in tqdm(range(0, num_interactions, self.batch_size), desc=f"Epoch {epoch + 1}/{self.num_epochs}"):
                 batch_indices = indices[start:start + self.batch_size]
                 users = self.train_data.src_node_ids[batch_indices]
@@ -200,30 +211,33 @@ class GraphMixerModel(BaseModel):
                     users, positive_item_ids, seen_items_mask, allow_repeats=allow_repeats,
                 )
                 negative_items = (negative_item_ids + self.n_users + 1)
-                all_embeddings = self.model.compute_node_temporal_embeddings(
-                    node_ids=np.concatenate([users, positive_items, negative_items.reshape(-1)]),
-                    node_interact_times=np.concatenate([
-                        times,
-                        times,
-                        np.repeat(times, self.num_candidates),
-                    ]),
-                    num_neighbors=self.num_neighbors,
-                    time_gap=self.time_gap,
-                )
-                user_embeddings = all_embeddings[:batch_size]
-                positive_embeddings = all_embeddings[batch_size:2 * batch_size]
-                negative_embeddings = all_embeddings[2 * batch_size:]
-                positive_scores = torch.sum(user_embeddings * positive_embeddings, dim=1)
-                negative_embeddings = negative_embeddings.view(batch_size, self.num_candidates, -1)
-                negative_scores = torch.einsum("bd,bkd->bk", user_embeddings, negative_embeddings)
-                loss = F.softplus(negative_scores - positive_scores.unsqueeze(1)).mean()
-                self.optimizer.zero_grad()
-                loss.backward()
-                self.optimizer.step()
+                with torch.autocast("cuda", enabled=self.amp_enabled):
+                    all_embeddings = self.model.compute_node_temporal_embeddings(
+                        node_ids=np.concatenate([users, positive_items, negative_items.reshape(-1)]),
+                        node_interact_times=np.concatenate([
+                            times,
+                            times,
+                            np.repeat(times, self.num_candidates),
+                        ]),
+                        num_neighbors=self.num_neighbors,
+                        time_gap=self.time_gap,
+                    )
+                    user_embeddings = all_embeddings[:batch_size]
+                    positive_embeddings = all_embeddings[batch_size:2 * batch_size]
+                    negative_embeddings = all_embeddings[2 * batch_size:]
+                    positive_scores = torch.sum(user_embeddings * positive_embeddings, dim=1)
+                    negative_embeddings = negative_embeddings.view(batch_size, self.num_candidates, -1)
+                    negative_scores = torch.einsum("bd,bkd->bk", user_embeddings, negative_embeddings)
+                    loss = F.softplus(negative_scores - positive_scores.unsqueeze(1)).mean()
+                self.optimizer.zero_grad(set_to_none=True)
+                self.scaler.scale(loss).backward()
+                self.scaler.step(self.optimizer)
+                self.scaler.update()
                 with torch.no_grad():
                     self.model.node_raw_features[0].zero_()
-                epoch_losses.append(loss.item())
-            mean_train_loss = float(np.mean(epoch_losses))
+                epoch_loss_sum += loss.detach().float()
+                epoch_batches += 1
+            mean_train_loss = (epoch_loss_sum / epoch_batches).item()
             log_dict = {"epoch": epoch + 1, "loss": mean_train_loss}
 
             if val_dataset is not None and metrics is not None:
@@ -262,33 +276,50 @@ class GraphMixerModel(BaseModel):
             split = "validation" if dataset._split == "val" else dataset._split
         predictions = np.zeros((dataset.n_users, top_n), dtype=np.int64)
         targets = dataset._holdout_df[["user_id", "timestamp"]]
-        if dataset._split == "val":
-            history_graph = pd.concat(
-                [dataset._df_train, dataset._df_val],
-                ignore_index=True,
+        cache_key = (id(dataset), dataset._split)
+        cached = self._evaluation_cache.get(cache_key)
+        if cached is None:
+            if dataset._split == "val":
+                history_graph = pd.concat(
+                    [dataset._df_train, dataset._df_val],
+                    ignore_index=True,
+                )
+            else:
+                history_graph = pd.concat(
+                    [dataset._df_train, dataset._df_val, dataset._df_test],
+                    ignore_index=True,
+                )
+            history_graph = history_graph.sort_values(
+                "timestamp", kind="mergesort"
+            ).reset_index(drop=True)
+            source_nodes = history_graph["user_id"].to_numpy(np.int64) + 1
+            destination_nodes = history_graph["item_id"].to_numpy(np.int64) + self.n_users + 1
+            timestamps = history_graph["timestamp"].to_numpy(np.float64)
+            edge_ids = np.arange(1, len(history_graph) + 1, dtype=np.int64)
+            history_data = Data(src_node_ids=source_nodes, dst_node_ids=destination_nodes, node_interact_times=timestamps, edge_ids=edge_ids, labels=np.ones(len(history_graph), dtype=np.float32))
+            eval_neighbor_sampler = get_neighbor_sampler(data=history_data,
+                                                        sample_neighbor_strategy="recent",
+                                                        seed=self.seed,
+                                                        preserve_timestamp_precision=dataset.name == "LastFM",
+                                                        max_node_id=self.n_users + self.n_items)
+            self.model.set_neighbor_sampler(eval_neighbor_sampler)
+            history_edge_features = np.zeros((len(history_graph) + 1, self.edge_feat_dim), dtype=np.float32)
+            history_edge_features[1:, 0] = 1.0
+            self.model.edge_raw_features = torch.from_numpy(history_edge_features).float().to(self.device)
+            history_by_user = {}
+            for user_id, group in history_graph.groupby("user_id", sort=False):
+                history_by_user[int(user_id)] = (
+                    group["timestamp"].to_numpy(np.float64),
+                    group["item_id"].to_numpy(np.int64),
+                )
+            cached = (
+                history_graph, eval_neighbor_sampler, self.model.edge_raw_features,
+                history_by_user,
             )
-        else:
-            history_graph = pd.concat(
-                [dataset._df_train, dataset._df_val, dataset._df_test],
-                ignore_index=True,
-            )
-        history_graph = history_graph.sort_values(
-            "timestamp", kind="mergesort"
-        ).reset_index(drop=True)
-        source_nodes = history_graph["user_id"].to_numpy(np.int64) + 1
-        destination_nodes = history_graph["item_id"].to_numpy(np.int64) + self.n_users + 1
-        timestamps = history_graph["timestamp"].to_numpy(np.float64)
-        edge_ids = np.arange(1, len(history_graph) + 1, dtype=np.int64)
-        history_data = Data(src_node_ids=source_nodes, dst_node_ids=destination_nodes, node_interact_times=timestamps, edge_ids=edge_ids, labels=np.ones(len(history_graph), dtype=np.float32))
-        eval_neighbor_sampler = get_neighbor_sampler(data=history_data,
-                                                    sample_neighbor_strategy="recent",
-                                                    seed=self.seed,
-                                                    preserve_timestamp_precision=dataset.name == "LastFM",
-                                                    max_node_id=self.n_users + self.n_items)
+            self._evaluation_cache[cache_key] = cached
+        history_graph, eval_neighbor_sampler, edge_features, history_by_user = cached
         self.model.set_neighbor_sampler(eval_neighbor_sampler)
-        history_edge_features = np.zeros((len(history_graph) + 1, self.edge_feat_dim), dtype=np.float32)
-        history_edge_features[1:, 0] = 1.0
-        self.model.edge_raw_features = torch.from_numpy(history_edge_features).float().to(self.device)
+        self.model.edge_raw_features = edge_features
         all_item_ids = np.arange(self.n_items, dtype=np.int64)
         all_item_nodes = all_item_ids + self.n_users + 1
 
@@ -300,20 +331,19 @@ class GraphMixerModel(BaseModel):
 
             user_embedding = self.model.compute_node_temporal_embeddings(node_ids=user_node, node_interact_times=user_time, num_neighbors=self.num_neighbors, time_gap=self.time_gap)
 
-            scores = np.empty(self.n_items, dtype=np.float32)
+            scores = torch.empty(self.n_items, dtype=torch.float32, device=self.device)
             for start in range(0, self.n_items, self.eval_item_batch_size):
                 end = min(start + self.eval_item_batch_size, self.n_items)
                 item_nodes = all_item_nodes[start:end]
                 item_times = np.full(len(item_nodes), target_time, dtype=np.float64)
                 item_embeddings = self.model.compute_node_temporal_embeddings(node_ids=item_nodes, node_interact_times=item_times, num_neighbors=self.num_neighbors, time_gap=self.time_gap)
-                scores[start:end] = torch.matmul(item_embeddings, user_embedding.squeeze(0)).cpu().numpy()
+                scores[start:end] = torch.matmul(item_embeddings, user_embedding.squeeze(0)).float()
 
             if dataset.name != "LastFM":
-                seen_items = history_graph.loc[(history_graph["user_id"] == user_id) & (history_graph["timestamp"] < target_time), "item_id"].to_numpy(np.int64)
-                scores[seen_items] = -np.inf
-            top_items = np.argpartition(scores, -top_n)[-top_n:]
-            top_items = top_items[np.argsort(scores[top_items])[::-1]]
-            predictions[user_id] = top_items
+                user_times, user_items = history_by_user[user_id]
+                seen_items = user_items[:np.searchsorted(user_times, target_time, side="left")]
+                scores[torch.as_tensor(seen_items, dtype=torch.long, device=self.device)] = -torch.inf
+            predictions[user_id] = torch.topk(scores, k=top_n).indices.cpu().numpy()
         return predictions
 
     def load_checkpoint(self, path):

@@ -3,8 +3,52 @@ import random
 import numpy as np
 import torch
 import torch.nn as nn
+from numba import njit, prange
 
 from graphmixer.utils.DataLoader import Data
+
+
+@njit(parallel=True)
+def _recent_neighbors(offsets, ids, edges, times, node_ids, query_times, width, output_times):
+    out_ids = np.zeros((len(node_ids), width), dtype=np.int64)
+    out_edges = np.zeros((len(node_ids), width), dtype=np.int64)
+    for row in prange(len(node_ids)):
+        start = offsets[node_ids[row]]
+        end = offsets[node_ids[row] + 1]
+        right = start + np.searchsorted(times[start:end], query_times[row], side="left")
+        left = max(start, right - width)
+        dst = width - (right - left)
+        for col in range(left, right):
+            out_ids[row, dst] = ids[col]
+            out_edges[row, dst] = edges[col]
+            output_times[row, dst] = times[col]
+            dst += 1
+    return out_ids, out_edges
+
+
+@njit(parallel=True)
+def _window_counts(offsets, ids, times, node_ids, query_times, time_gap):
+    counts = np.zeros(len(node_ids), dtype=np.int64)
+    for row in prange(len(node_ids)):
+        start = offsets[node_ids[row]]
+        end = offsets[node_ids[row] + 1]
+        left = start + np.searchsorted(times[start:end], query_times[row] - time_gap, side="right")
+        right = start + np.searchsorted(times[start:end], query_times[row], side="left")
+        counts[row] = len(np.unique(ids[left:right]))
+    return counts
+
+
+@njit(parallel=True)
+def _window_neighbors(offsets, ids, times, node_ids, query_times, time_gap, output_offsets, output_ids, owners):
+    for row in prange(len(node_ids)):
+        start = offsets[node_ids[row]]
+        end = offsets[node_ids[row] + 1]
+        left = start + np.searchsorted(times[start:end], query_times[row] - time_gap, side="right")
+        right = start + np.searchsorted(times[start:end], query_times[row], side="left")
+        unique_ids = np.unique(ids[left:right])
+        for col in range(len(unique_ids)):
+            output_ids[output_offsets[row] + col] = unique_ids[col]
+            owners[output_offsets[row] + col] = row
 
 
 def set_random_seed(seed: int = 0):
@@ -109,40 +153,30 @@ class NeighborSampler:
                     self.compute_sampled_probabilities(neighbor_times)
                 )
 
+        self.offsets = np.zeros(len(self.nodes_neighbor_ids) + 1, dtype=np.int64)
+        self.offsets[1:] = np.cumsum([len(ids) for ids in self.nodes_neighbor_ids])
+        self.csr_neighbor_ids = np.concatenate(self.nodes_neighbor_ids).astype(np.int64)
+        self.csr_edge_ids = np.concatenate(self.nodes_edge_ids).astype(np.int64)
+        self.csr_times = np.concatenate(self.nodes_neighbor_times).astype(np.float64)
+
         if self.seed is not None:
             self.random_state = np.random.RandomState(self.seed)
 
     def get_neighbors_in_time_window(self, node_ids: np.ndarray, node_interact_times: np.ndarray, time_gap: float):
-        neighbor_chunks = []
-        neighbor_counts = np.zeros(len(node_ids), dtype=np.int64)
-
-        for owner_id, (node_id, interact_time) in enumerate(zip(node_ids, node_interact_times)):
-            times = self.nodes_neighbor_times[node_id]
-
-            left = np.searchsorted(
-                times,
-                interact_time - time_gap,
-                side="right"
-            )
-            right = np.searchsorted(
-                times,
-                interact_time,
-                side="left"
-            )
-            neighbor_ids = self.nodes_neighbor_ids[node_id][left:right]
-            neighbor_ids = np.unique(neighbor_ids)
-            neighbor_counts[owner_id] = len(neighbor_ids)
-            if len(neighbor_ids) > 0:
-                neighbor_chunks.append(neighbor_ids)
-
-        if neighbor_chunks:
-            all_neighbor_ids = np.concatenate(neighbor_chunks).astype(np.int64, copy=False)
-            owner_ids = np.repeat(np.arange(len(node_ids), dtype=np.int64), neighbor_counts)
-        else:
-            all_neighbor_ids = np.empty(0, dtype=np.int64)
-            owner_ids = np.empty(0, dtype=np.int64)
-
-        return all_neighbor_ids, owner_ids, neighbor_counts
+        counts = _window_counts(
+            self.offsets, self.csr_neighbor_ids, self.csr_times,
+            node_ids, node_interact_times, time_gap,
+        )
+        offsets = np.empty(len(node_ids) + 1, dtype=np.int64)
+        offsets[0] = 0
+        np.cumsum(counts, out=offsets[1:])
+        ids = np.empty(offsets[-1], dtype=np.int64)
+        owners = np.empty(offsets[-1], dtype=np.int64)
+        _window_neighbors(
+            self.offsets, self.csr_neighbor_ids, self.csr_times,
+            node_ids, node_interact_times, time_gap, offsets, ids, owners,
+        )
+        return ids, owners, counts
     
     def compute_sampled_probabilities(self, node_neighbor_times: np.ndarray):
         if len(node_neighbor_times) == 0:
@@ -191,6 +225,14 @@ class NeighborSampler:
         assert num_neighbors > 0, (
             "Number of sampled neighbors for each node should be greater than 0!"
         )
+
+        if self.sample_neighbor_strategy == "recent":
+            times = np.zeros((len(node_ids), num_neighbors), dtype=self.timestamp_dtype)
+            ids, edges = _recent_neighbors(
+                self.offsets, self.csr_neighbor_ids, self.csr_edge_ids,
+                self.csr_times, node_ids, node_interact_times, num_neighbors, times,
+            )
+            return ids, edges, times
 
         nodes_neighbor_ids = np.zeros(
             (len(node_ids), num_neighbors)

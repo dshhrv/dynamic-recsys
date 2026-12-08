@@ -13,6 +13,7 @@ num_epochs: 10
 num_neighbors: 10
 time_gap: 2000
 device: mps
+amp: false
 seed: 0
 node_feat_dim: 64
 edge_feat_dim: 1
