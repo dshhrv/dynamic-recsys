@@ -1,6 +1,7 @@
-from src.base import BaseModel, load_weights, save_weights
+from src.base import BaseModel, save_weights
 from src.utils.clearml_logger import current_run, init_run
 import torch
+import torch.nn.functional as F
 import random
 import numpy as np
 import pandas as pd
@@ -65,6 +66,22 @@ class GraphMixerModel(BaseModel):
         self.best_val_ndcg = -np.inf
         self.best_state_dict = None
 
+    def _sample_negative_items(self, users, positive_item_ids, seen_items_mask, allow_repeats=False):
+        shape = (len(users), self.num_candidates)
+        if allow_repeats:
+            if self.n_items < 2:
+                raise ValueError("Negative sampling requires at least two items")
+            sampled = self.rng.randint(0, self.n_items - 1, size=shape)
+            return sampled + (sampled >= positive_item_ids[:, None])
+
+        sampled = self.rng.randint(0, self.n_items, size=shape)
+        collisions = (sampled == positive_item_ids[:, None]) | seen_items_mask[users[:, None], sampled]
+        while collisions.any():
+            sampled[collisions] = self.rng.randint(0, self.n_items, size=int(collisions.sum()))
+            collisions = (sampled == positive_item_ids[:, None]) | seen_items_mask[users[:, None], sampled]
+        seen_items_mask[users, positive_item_ids] = True
+        return sampled
+
     def fit(
         self,
         train_dataset,
@@ -106,6 +123,7 @@ class GraphMixerModel(BaseModel):
 
         self.n_users = train_dataset.n_users
         self.n_items = train_dataset.n_items
+        allow_repeats = train_dataset.name == "LastFM"
 
         train_df = (train_dataset._df.sort_values("timestamp", kind="mergesort").reset_index(drop=True))
         self.train_df = train_df.copy()
@@ -140,6 +158,8 @@ class GraphMixerModel(BaseModel):
             data=self.train_data,
             sample_neighbor_strategy="recent",
             seed=self.seed,
+            preserve_timestamp_precision=train_dataset.name == "LastFM",
+            max_node_id=self.n_users + self.n_items,
         )
         self.model = GraphMixer(
             node_raw_features=node_features,
@@ -155,7 +175,9 @@ class GraphMixerModel(BaseModel):
             device=str(self.device),
         ).to(self.device)
         if resume_epoch and checkpoint_path is not None:
-            load_weights(self.model, checkpoint_path)
+            weights = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+            weights.setdefault("node_raw_features", self.model.node_raw_features.detach().cpu())
+            self.model.load_state_dict(weights)
         self.train_edge_raw_features = self.model.edge_raw_features.clone()
 
         self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=self.learning_rate, weight_decay=1e-2)
@@ -173,15 +195,10 @@ class GraphMixerModel(BaseModel):
                 positive_items = self.train_data.dst_node_ids[batch_indices]
                 times = self.train_data.node_interact_times[batch_indices]
                 batch_size = len(batch_indices)
-                negative_item_ids = self.rng.randint(0, self.n_items, size=(batch_size, self.num_candidates))
                 positive_item_ids = positive_items - self.n_users - 1
-                collisions = (negative_item_ids == positive_item_ids[:, None]) | seen_items_mask[users[:, None], negative_item_ids]
-                while collisions.any():
-                    negative_item_ids[collisions] = self.rng.randint(
-                        0, self.n_items, size=int(collisions.sum())
-                    )
-                    collisions = (negative_item_ids == positive_item_ids[:, None]) | seen_items_mask[users[:, None], negative_item_ids]
-                seen_items_mask[users, positive_item_ids] = True
+                negative_item_ids = self._sample_negative_items(
+                    users, positive_item_ids, seen_items_mask, allow_repeats=allow_repeats,
+                )
                 negative_items = (negative_item_ids + self.n_users + 1)
                 all_embeddings = self.model.compute_node_temporal_embeddings(
                     node_ids=np.concatenate([users, positive_items, negative_items.reshape(-1)]),
@@ -199,10 +216,12 @@ class GraphMixerModel(BaseModel):
                 positive_scores = torch.sum(user_embeddings * positive_embeddings, dim=1)
                 negative_embeddings = negative_embeddings.view(batch_size, self.num_candidates, -1)
                 negative_scores = torch.einsum("bd,bkd->bk", user_embeddings, negative_embeddings)
-                loss = -torch.log(torch.sigmoid(positive_scores.unsqueeze(1) - negative_scores) + 1e-8).mean()
+                loss = F.softplus(negative_scores - positive_scores.unsqueeze(1)).mean()
                 self.optimizer.zero_grad()
                 loss.backward()
                 self.optimizer.step()
+                with torch.no_grad():
+                    self.model.node_raw_features[0].zero_()
                 epoch_losses.append(loss.item())
             mean_train_loss = float(np.mean(epoch_losses))
             log_dict = {"epoch": epoch + 1, "loss": mean_train_loss}
@@ -263,7 +282,9 @@ class GraphMixerModel(BaseModel):
         history_data = Data(src_node_ids=source_nodes, dst_node_ids=destination_nodes, node_interact_times=timestamps, edge_ids=edge_ids, labels=np.ones(len(history_graph), dtype=np.float32))
         eval_neighbor_sampler = get_neighbor_sampler(data=history_data,
                                                     sample_neighbor_strategy="recent",
-                                                    seed=self.seed)
+                                                    seed=self.seed,
+                                                    preserve_timestamp_precision=dataset.name == "LastFM",
+                                                    max_node_id=self.n_users + self.n_items)
         self.model.set_neighbor_sampler(eval_neighbor_sampler)
         history_edge_features = np.zeros((len(history_graph) + 1, self.edge_feat_dim), dtype=np.float32)
         history_edge_features[1:, 0] = 1.0
@@ -287,8 +308,9 @@ class GraphMixerModel(BaseModel):
                 item_embeddings = self.model.compute_node_temporal_embeddings(node_ids=item_nodes, node_interact_times=item_times, num_neighbors=self.num_neighbors, time_gap=self.time_gap)
                 scores[start:end] = torch.matmul(item_embeddings, user_embedding.squeeze(0)).cpu().numpy()
 
-            seen_items = history_graph.loc[(history_graph["user_id"] == user_id) & (history_graph["timestamp"] < target_time), "item_id"].to_numpy(np.int64)
-            scores[seen_items] = -np.inf
+            if dataset.name != "LastFM":
+                seen_items = history_graph.loc[(history_graph["user_id"] == user_id) & (history_graph["timestamp"] < target_time), "item_id"].to_numpy(np.int64)
+                scores[seen_items] = -np.inf
             top_items = np.argpartition(scores, -top_n)[-top_n:]
             top_items = top_items[np.argsort(scores[top_items])[::-1]]
             predictions[user_id] = top_items

@@ -24,7 +24,9 @@ class GraphMixer(nn.Module):
         super().__init__()
 
         self.device = torch.device(device)
-        self.node_raw_features = torch.from_numpy(node_raw_features.astype(np.float32)).to(self.device)
+        self.node_raw_features = nn.Parameter(
+            torch.from_numpy(node_raw_features.astype(np.float32)).to(self.device)
+        )
         self.edge_raw_features = torch.from_numpy(edge_raw_features.astype(np.float32)).to(self.device)
 
         self.neighbor_sampler = neighbor_sampler

@@ -74,9 +74,11 @@ class NeighborSampler:
         sample_neighbor_strategy: str = "uniform",
         time_scaling_factor: float = 0.0,
         seed: int = None,
+        preserve_timestamp_precision: bool = False,
     ):
         self.sample_neighbor_strategy = sample_neighbor_strategy
         self.seed = seed
+        self.timestamp_dtype = np.float64 if preserve_timestamp_precision else np.float32
 
         self.nodes_neighbor_ids = []
         self.nodes_edge_ids = []
@@ -198,7 +200,7 @@ class NeighborSampler:
         ).astype(np.longlong)
         nodes_neighbor_times = np.zeros(
             (len(node_ids), num_neighbors)
-        ).astype(np.float32)
+        ).astype(self.timestamp_dtype)
 
         for idx, (node_id, node_interact_time) in enumerate(
             zip(node_ids, node_interact_times)
@@ -352,8 +354,11 @@ def get_neighbor_sampler(
     sample_neighbor_strategy: str = "uniform",
     time_scaling_factor: float = 0.0,
     seed: int = None,
+    preserve_timestamp_precision: bool = False,
+    max_node_id: int = None,
 ):
-    max_node_id = max(data.src_node_ids.max(), data.dst_node_ids.max())
+    observed_max_node_id = max(data.src_node_ids.max(), data.dst_node_ids.max())
+    max_node_id = max(observed_max_node_id, max_node_id or 0)
     adj_list = [[] for _ in range(max_node_id + 1)]
 
     for src_node_id, dst_node_id, edge_id, node_interact_time in zip(
@@ -374,6 +379,7 @@ def get_neighbor_sampler(
         sample_neighbor_strategy=sample_neighbor_strategy,
         time_scaling_factor=time_scaling_factor,
         seed=seed,
+        preserve_timestamp_precision=preserve_timestamp_precision,
     )
 
 

@@ -3,8 +3,8 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.optim as optim
-from torch.utils.checkpoint import checkpoint
-from tgn.utils.checkpoint import checkpoint_contexts
+# from torch.utils.checkpoint import checkpoint
+# from tgn.utils.checkpoint import checkpoint_contexts
 from tqdm import tqdm
 
 from src.base import BaseModel, load_weights, save_weights
@@ -54,15 +54,22 @@ class TGNModel(BaseModel):
         self.n_epochs = n_epochs
         self.batch_size = int(batch_size)
         self.memory_batch_size = int(memory_batch_size)
+        if self.memory_batch_size <= 0 or self.batch_size <= 0:
+            raise ValueError("batch_size and memory_batch_size must be positive")
         self.use_window = bool(use_window)
-        # self.window_batches = int(window_batches)
-        # if self.use_window:
-        #     self.gradient_accumulation_steps = self.window_batches
-        # else:
-        #     self.gradient_accumulation_steps = (
-        #         self.batch_size // self.memory_batch_size
-        #     )
+        self.window_batches = int(window_batches)
+        if self.use_window:
+            self.gradient_accumulation_steps = self.window_batches
+        else:
+            self.gradient_accumulation_steps = (
+                self.batch_size // self.memory_batch_size
+            )
         # self.backprop_every = int(backprop_every)
+        if self.use_window:
+            if self.window_batches <= 0:
+                raise ValueError("window_batches must be positive")
+        elif self.batch_size % self.memory_batch_size:
+            raise ValueError("batch_size must be a multiple of memory_batch_size")
         self.learning_rate = 3e-4
         self.device = torch.device(device)
         self.seed = int(seed)
@@ -103,55 +110,54 @@ class TGNModel(BaseModel):
         self.best_train_memory = None
         self.test_metrics = None
 
-    # def _compute_full_catalog_logits(
-    #     self, user_embeddings, memory, last_update, all_item_nodes, timestamps
-    # ):
-    #     batch_size = len(timestamps)
-    #     memory_input = (
-    #         memory if memory is not None else user_embeddings.new_empty(0)
-    #     )
-    #     last_update_input = (
-    #         last_update
-    #         if last_update is not None
-    #         else user_embeddings.new_empty(0)
-    #     )
-    #     catalog_logits = []
-    #
-    #     for start in range(0, self.n_items, self.item_chunk_size):
-    #         chunk_items = all_item_nodes[start : start + self.item_chunk_size]
-    #         chunk_size = len(chunk_items)
-    #         candidate_nodes = np.tile(chunk_items, batch_size)
-    #         candidate_timestamps = np.repeat(timestamps, chunk_size)
-    #
-    #         def score_chunk(
-    #             users,
-    #             memory_state,
-    #             last_update_state,
-    #             candidate_nodes=candidate_nodes,
-    #             candidate_timestamps=candidate_timestamps,
-    #             chunk_size=chunk_size,
-    #         ):
-    #             candidate_embeddings = self.model.compute_candidate_embeddings(
-    #                 candidate_nodes,
-    #                 candidate_timestamps,
-    #                 memory_state if self.use_memory else None,
-    #                 last_update_state if self.use_memory else None,
-    #                 self.n_degree,
-    #             ).view(batch_size, chunk_size, -1)
-    #             return torch.einsum("bd,bid->bi", users, candidate_embeddings)
-    #
-    #         catalog_logits.append(
-    #             checkpoint(
-    #                 score_chunk,
-    #                 user_embeddings,
-    #                 memory_input,
-    #                 last_update_input,
-    #                 use_reentrant=False,
-    #             )
-    #         )
-    #
-    #     return torch.cat(catalog_logits, dim=1)
-    #
+    def _compute_full_catalog_logits(
+        self, user_embeddings, memory, last_update, all_item_nodes, timestamps
+    ):
+        batch_size = len(timestamps)
+        memory_input = (
+            memory if memory is not None else user_embeddings.new_empty(0)
+        )
+        last_update_input = (
+            last_update
+            if last_update is not None
+            else user_embeddings.new_empty(0)
+        )
+        catalog_logits = []
+
+        for start in range(0, self.n_items, self.item_chunk_size):
+            chunk_items = all_item_nodes[start : start + self.item_chunk_size]
+            chunk_size = len(chunk_items)
+            candidate_nodes = np.tile(chunk_items, batch_size)
+            candidate_timestamps = np.repeat(timestamps, chunk_size)
+
+            def score_chunk(
+                users,
+                memory_state,
+                last_update_state,
+                candidate_nodes=candidate_nodes,
+                candidate_timestamps=candidate_timestamps,
+                chunk_size=chunk_size,
+            ):
+                candidate_embeddings = self.model.compute_candidate_embeddings(
+                    candidate_nodes,
+                    candidate_timestamps,
+                    memory_state if self.use_memory else None,
+                    last_update_state if self.use_memory else None,
+                    self.n_degree,
+                ).view(batch_size, chunk_size, -1)
+                return torch.einsum("bd,bid->bi", users, candidate_embeddings)
+
+            catalog_logits.append(
+                score_chunk(user_embeddings, memory_input, last_update_input)
+            )
+            # Activation checkpointing disabled:
+            # catalog_logits.append(checkpoint(
+            #     score_chunk, user_embeddings, memory_input, last_update_input,
+            #     use_reentrant=False,
+            # ))
+
+        return torch.cat(catalog_logits, dim=1)
+
     def _prepare_batch(self, start, end):
         sources = self.train_data.sources[start:end]
         destinations = self.train_data.destinations[start:end]
@@ -244,12 +250,13 @@ class TGNModel(BaseModel):
                     "batch_size": self.batch_size,
                     "memory_batch_size": self.memory_batch_size,
                     "use_window": self.use_window,
-                    # "window_batches": self.window_batches,
-                    # "gradient_accumulation_steps": (
-                    #     self.gradient_accumulation_steps
-                    # ),
-                    "checkpoint_batch_size": self.memory_batch_size,
-                    "optimizer_steps_per_epoch": 1,
+                    "window_batches": self.window_batches,
+                    "gradient_accumulation_steps": self.gradient_accumulation_steps,
+                    "optimizer_steps_per_epoch": int(np.ceil(
+                        len(train_dataset._df) / (
+                            self.memory_batch_size * self.gradient_accumulation_steps
+                        )
+                    )),
                     "learning_rate": self.learning_rate,
                     "n_heads": self.n_heads,
                     "dropout": self.dropout,
@@ -357,21 +364,19 @@ class TGNModel(BaseModel):
 
         num_interactions = self.train_data.n_interactions
         num_memory_batches = int(np.ceil(num_interactions / self.memory_batch_size))
-        # num_batches = int(np.ceil(num_interactions / self.batch_size))
-        # if self.use_window:
-        #     num_batches = int(np.ceil(num_memory_batches / self.window_batches))
-        # all_item_nodes = (
-        #     np.arange(
-        #         self.n_users + 1,
-        #         self.n_users + self.n_items + 1,
-        #         dtype=np.int64,
-        #     )
-        #     if self.loss_type == "fce"
-        #     else None
-        # )
-        # total_steps = max(1, (self.n_epochs - resume_epoch) * num_batches)
-        num_batches = num_memory_batches
-        total_steps = max(1, self.n_epochs - resume_epoch)
+        num_batches = int(np.ceil(num_interactions / self.batch_size))
+        if self.use_window:
+            num_batches = int(np.ceil(num_memory_batches / self.window_batches))
+        all_item_nodes = (
+            np.arange(
+                self.n_users + 1,
+                self.n_users + self.n_items + 1,
+                dtype=np.int64,
+            )
+            if self.loss_type == "fce"
+            else None
+        )
+        total_steps = max(1, (self.n_epochs - resume_epoch) * num_batches)
         self.scheduler = optim.lr_scheduler.OneCycleLR(
             self.optimizer,
             max_lr=1e-3,
@@ -385,193 +390,195 @@ class TGNModel(BaseModel):
 
         for epoch in range(resume_epoch, self.n_epochs):
             self.model.train()
-            # if self.use_memory:
-            #     self.model.memory.__init_memory__()
-            #     with torch.no_grad():
-            #         self.model.memory.last_update.zero_()
-            # if self.loss_type == "bpr":
-            #     self.seen_items_mask = np.zeros(
-            #         (self.n_users, self.n_items), dtype=bool
-            #     )
-            # train_progress = tqdm(
-            #     total=num_batches,
-            #     desc=f"Train {epoch + 1}/{self.n_epochs}",
-            #     leave=True,
-            # )
-            # epoch_loss = torch.zeros((), device=self.device)
-            # for memory_batch in range(num_memory_batches):
-            #     accumulation_index = (
-            #         memory_batch % self.gradient_accumulation_steps
-            #     )
-            #     if accumulation_index == 0:
-            #         self.optimizer.zero_grad()
-            #         if self.use_window:
-            #             self.model.memory.__init_memory__()
-            #             window_loss = torch.zeros((), device=self.device)
-            #             optimization_batch_start = memory_batch * self.memory_batch_size
-            #             optimization_batch_size = min(
-            #                 self.window_batches * self.memory_batch_size,
-            #                 num_interactions - optimization_batch_start,
-            #             )
-            #         else:
-            #             optimization_batch_start = ((memory_batch // self.gradient_accumulation_steps) * self.batch_size)
-            #             optimization_batch_size = min(self.batch_size, num_interactions - optimization_batch_start,)
-            #         optimization_batch_loss = torch.zeros((), device=self.device)
-            #
-            #     start = memory_batch * self.memory_batch_size
-            #     end = min(start + self.memory_batch_size, num_interactions)
-            #
-            #     sources = self.train_data.sources[start:end]
-            #     destinations = self.train_data.destinations[start:end]
-            #     timestamps = self.train_data.timestamps[start:end]
-            #     edge_idxs = self.train_data.edge_idxs[start:end]
-            #
-            #     batch_size = end - start
-            #     positive_item_ids = destinations - self.n_users - 1
-            #     user_embeddings, positive_embeddings, memory, last_update = (
-            #         self.model.compute_event_embeddings(
-            #             sources,
-            #             destinations,
-            #             timestamps,
-            #             edge_idxs,
-            #             self.n_degree,
-            #         )
-            #     )
-            #     if self.loss_type == "fce":
-            #         catalog_logits = self._compute_full_catalog_logits(
-            #             user_embeddings,
-            #             memory,
-            #             last_update,
-            #             all_item_nodes,
-            #             timestamps,
-            #         )
-            #         targets = torch.as_tensor(
-            #             positive_item_ids, dtype=torch.long, device=self.device
-            #         )
-            #         loss = self.loss_function(catalog_logits, targets)
-            #     else:
-            #         negative_item_ids = np.empty(
-            #             (batch_size, self.num_candidates),
-            #             dtype=np.int64,
-            #         )
-            #         if self.loss_type == "cse":
-            #             for row, positive_item_id in enumerate(
-            #                 positive_item_ids
-            #             ):
-            #                 sampled_ids = self.rng.choice(
-            #                     self.n_items - 1,
-            #                     size=self.num_candidates,
-            #                     replace=False,
-            #                 )
-            #                 negative_item_ids[row] = sampled_ids + (
-            #                     sampled_ids >= positive_item_id
-            #                 )
-            #         else:
-            #             user_ids = sources - 1
-            #             for row in range(batch_size):
-            #                 user_id = user_ids[row]
-            #                 positive_item_id = positive_item_ids[row]
-            #                 excluded = self.seen_items_mask[user_id].copy()
-            #                 excluded[positive_item_id] = True
-            #                 available = np.flatnonzero(~excluded)
-            #                 negative_item_ids[row] = self.rng.choice(
-            #                     available,
-            #                     size=self.num_candidates,
-            #                     replace=False,
-            #                 )
-            #                 self.seen_items_mask[user_id, positive_item_id] = True
-            #
-            #             self.seen_items_mask[user_ids, positive_item_ids] = True
-            #         negative_nodes = (
-            #             negative_item_ids + self.n_users + 1
-            #         ).reshape(-1)
-            #         negative_timestamps = np.repeat(
-            #             timestamps, self.num_candidates
-            #         )
-            #         negative_embeddings = (
-            #             self.model.compute_candidate_embeddings(
-            #                 negative_nodes,
-            #                 negative_timestamps,
-            #                 memory,
-            #                 last_update,
-            #                 self.n_degree,
-            #             ).view(batch_size, self.num_candidates, -1)
-            #         )
-            #         positive_scores = torch.sum(
-            #             user_embeddings * positive_embeddings, dim=1
-            #         )
-            #         negative_scores = torch.einsum(
-            #             "bd,bnd->bn", user_embeddings, negative_embeddings
-            #         )
-            #         loss = self.loss_function(positive_scores, negative_scores)
-            #     # self.optimizer.zero_grad()
-            #     # loss.backward()
-            #     # self.optimizer.step()
-            #     loss_weight = batch_size / optimization_batch_size
-            #     if self.use_window:
-            #         # (loss * loss_weight).backward()
-            #         # self.model.memory.detach_memory()
-            #         window_loss = window_loss + loss * loss_weight
-            #     else:
-            #         (loss * loss_weight).backward()
-            #
-            #         if self.use_memory:
-            #             self.model.memory.detach_memory()
-            #
-            #     weighted_loss = loss.detach() * batch_size
-            #     epoch_loss += weighted_loss
-            #     optimization_batch_loss += weighted_loss
-            #     is_last_memory_batch = (memory_batch + 1 == num_memory_batches)
-            #     accumulation_complete = (accumulation_index + 1 == self.gradient_accumulation_steps)
-            #     if accumulation_complete or is_last_memory_batch:
-            #         if self.use_window:
-            #             window_loss.backward()
-            #             self.model.memory.detach_memory()
-            #             window_loss = None
-            #         self.optimizer.step()
-            #         self.scheduler.step()
-            #         with torch.no_grad():
-            #             self.model.node_raw_features[0].zero_()
-            #             if self.use_memory:
-            #                 self.model.memory.initial_memory[0].zero_()
-            #         optimization_batch = (memory_batch // self.gradient_accumulation_steps)
-            #         train_progress.update(1)
-            #         if (optimization_batch % 50 == 0 or optimization_batch + 1 == num_batches):
-            #             mean_batch_loss = (optimization_batch_loss / optimization_batch_size).item()
-            #             train_progress.set_postfix(
-            #                 loss=f"{mean_batch_loss:.4f}"
-            #             )
-            # train_progress.close()
-            self.optimizer.zero_grad(set_to_none=True)
-            state = self.model.initialize_memory()
-            if self.loss_type == "bpr":
-                self.seen_items_mask = np.zeros((self.n_users, self.n_items), dtype=bool)
-            epoch_loss = torch.zeros((), device=self.device)
-            total_examples = 0
-            train_progress = tqdm(total=num_batches, desc=f"Train {epoch + 1}/{self.n_epochs}", leave=True)
-            for start in range(0, num_interactions, self.memory_batch_size):
-                end = min(start + self.memory_batch_size, num_interactions)
-                batch = self._prepare_batch(start, end)
-                state, batch_loss = checkpoint(
-                    self._forward_block, state, batch, use_reentrant=False,
-                    context_fn=lambda: checkpoint_contexts(self.device),
-                )
-                epoch_loss = epoch_loss + batch_loss
-                total_examples += end - start
-                train_progress.update(1)
-            train_progress.close()
-            loss = epoch_loss / total_examples
-            loss.backward()
-            self.optimizer.step()
-            self.scheduler.step()
-            with torch.no_grad():
-                self.model.node_raw_features[0].zero_()
-                if self.use_memory:
-                    self.model.memory.initial_memory[0].zero_()
             if self.use_memory:
-                self.model.memory.install_evaluation_state(state)
-            mean_train_loss = loss.item()
-            del state, batch, batch_loss, loss, epoch_loss
+                self.model.memory.__init_memory__()
+                with torch.no_grad():
+                    self.model.memory.last_update.zero_()
+            if self.loss_type == "bpr":
+                self.seen_items_mask = np.zeros(
+                    (self.n_users, self.n_items), dtype=bool
+                )
+            train_progress = tqdm(
+                total=num_batches,
+                desc=f"Train {epoch + 1}/{self.n_epochs}",
+                leave=True,
+            )
+            epoch_loss = torch.zeros((), device=self.device)
+            for memory_batch in range(num_memory_batches):
+                accumulation_index = (
+                    memory_batch % self.gradient_accumulation_steps
+                )
+                if accumulation_index == 0:
+                    self.optimizer.zero_grad()
+                    if self.use_window:
+                        self.model.memory.__init_memory__()
+                        window_loss = torch.zeros((), device=self.device)
+                        optimization_batch_start = memory_batch * self.memory_batch_size
+                        optimization_batch_size = min(
+                            self.window_batches * self.memory_batch_size,
+                            num_interactions - optimization_batch_start,
+                        )
+                    else:
+                        optimization_batch_start = ((memory_batch // self.gradient_accumulation_steps) * self.batch_size)
+                        optimization_batch_size = min(self.batch_size, num_interactions - optimization_batch_start,)
+                    optimization_batch_loss = torch.zeros((), device=self.device)
+
+                start = memory_batch * self.memory_batch_size
+                end = min(start + self.memory_batch_size, num_interactions)
+
+                sources = self.train_data.sources[start:end]
+                destinations = self.train_data.destinations[start:end]
+                timestamps = self.train_data.timestamps[start:end]
+                edge_idxs = self.train_data.edge_idxs[start:end]
+
+                batch_size = end - start
+                positive_item_ids = destinations - self.n_users - 1
+                user_embeddings, positive_embeddings, memory, last_update = (
+                    self.model.compute_event_embeddings(
+                        sources,
+                        destinations,
+                        timestamps,
+                        edge_idxs,
+                        self.n_degree,
+                    )
+                )
+                if self.loss_type == "fce":
+                    catalog_logits = self._compute_full_catalog_logits(
+                        user_embeddings,
+                        memory,
+                        last_update,
+                        all_item_nodes,
+                        timestamps,
+                    )
+                    targets = torch.as_tensor(
+                        positive_item_ids, dtype=torch.long, device=self.device
+                    )
+                    loss = self.loss_function(catalog_logits, targets)
+                else:
+                    negative_item_ids = np.empty(
+                        (batch_size, self.num_candidates),
+                        dtype=np.int64,
+                    )
+                    if self.loss_type == "cse":
+                        for row, positive_item_id in enumerate(
+                            positive_item_ids
+                        ):
+                            sampled_ids = self.rng.choice(
+                                self.n_items - 1,
+                                size=self.num_candidates,
+                                replace=False,
+                            )
+                            negative_item_ids[row] = sampled_ids + (
+                                sampled_ids >= positive_item_id
+                            )
+                    else:
+                        user_ids = sources - 1
+                        for row in range(batch_size):
+                            user_id = user_ids[row]
+                            positive_item_id = positive_item_ids[row]
+                            excluded = self.seen_items_mask[user_id].copy()
+                            excluded[positive_item_id] = True
+                            available = np.flatnonzero(~excluded)
+                            negative_item_ids[row] = self.rng.choice(
+                                available,
+                                size=self.num_candidates,
+                                replace=False,
+                            )
+                            self.seen_items_mask[user_id, positive_item_id] = True
+
+                        self.seen_items_mask[user_ids, positive_item_ids] = True
+                    negative_nodes = (
+                        negative_item_ids + self.n_users + 1
+                    ).reshape(-1)
+                    negative_timestamps = np.repeat(
+                        timestamps, self.num_candidates
+                    )
+                    negative_embeddings = (
+                        self.model.compute_candidate_embeddings(
+                            negative_nodes,
+                            negative_timestamps,
+                            memory,
+                            last_update,
+                            self.n_degree,
+                        ).view(batch_size, self.num_candidates, -1)
+                    )
+                    positive_scores = torch.sum(
+                        user_embeddings * positive_embeddings, dim=1
+                    )
+                    negative_scores = torch.einsum(
+                        "bd,bnd->bn", user_embeddings, negative_embeddings
+                    )
+                    loss = self.loss_function(positive_scores, negative_scores)
+                # self.optimizer.zero_grad()
+                # loss.backward()
+                # self.optimizer.step()
+                loss_weight = batch_size / optimization_batch_size
+                if self.use_window:
+                    # (loss * loss_weight).backward()
+                    # self.model.memory.detach_memory()
+                    window_loss = window_loss + loss * loss_weight
+                else:
+                    (loss * loss_weight).backward()
+
+                    if self.use_memory:
+                        self.model.memory.detach_memory()
+
+                weighted_loss = loss.detach() * batch_size
+                epoch_loss += weighted_loss
+                optimization_batch_loss += weighted_loss
+                is_last_memory_batch = (memory_batch + 1 == num_memory_batches)
+                accumulation_complete = (accumulation_index + 1 == self.gradient_accumulation_steps)
+                if accumulation_complete or is_last_memory_batch:
+                    if self.use_window:
+                        window_loss.backward()
+                        self.model.memory.detach_memory()
+                        window_loss = None
+                    self.optimizer.step()
+                    self.scheduler.step()
+                    with torch.no_grad():
+                        self.model.node_raw_features[0].zero_()
+                        if self.use_memory:
+                            self.model.memory.initial_memory[0].zero_()
+                    optimization_batch = (memory_batch // self.gradient_accumulation_steps)
+                    train_progress.update(1)
+                    if (optimization_batch % 50 == 0 or optimization_batch + 1 == num_batches):
+                        mean_batch_loss = (optimization_batch_loss / optimization_batch_size).item()
+                        train_progress.set_postfix(
+                            loss=f"{mean_batch_loss:.4f}"
+                        )
+            train_progress.close()
+            mean_train_loss = (epoch_loss / num_interactions).item()
+            # Full-epoch activation checkpointing disabled; use the loop above.
+            # self.optimizer.zero_grad(set_to_none=True)
+            # state = self.model.initialize_memory()
+            # if self.loss_type == "bpr":
+            #     self.seen_items_mask = np.zeros((self.n_users, self.n_items), dtype=bool)
+            # epoch_loss = torch.zeros((), device=self.device)
+            # total_examples = 0
+            # train_progress = tqdm(total=num_batches, desc=f"Train {epoch + 1}/{self.n_epochs}", leave=True)
+            # for start in range(0, num_interactions, self.memory_batch_size):
+            #     end = min(start + self.memory_batch_size, num_interactions)
+            #     batch = self._prepare_batch(start, end)
+            #     state, batch_loss = checkpoint(
+            #         self._forward_block, state, batch, use_reentrant=False,
+            #         context_fn=lambda: checkpoint_contexts(self.device),
+            #     )
+            #     epoch_loss = epoch_loss + batch_loss
+            #     total_examples += end - start
+            #     train_progress.update(1)
+            # train_progress.close()
+            # loss = epoch_loss / total_examples
+            # loss.backward()
+            # self.optimizer.step()
+            # self.scheduler.step()
+            # with torch.no_grad():
+            #     self.model.node_raw_features[0].zero_()
+            #     if self.use_memory:
+            #         self.model.memory.initial_memory[0].zero_()
+            # if self.use_memory:
+            #     self.model.memory.install_evaluation_state(state)
+            # mean_train_loss = loss.item()
+            # del state, batch, batch_loss, loss, epoch_loss
             self.model.eval()
             # mean_train_loss = (epoch_loss / num_interactions).item()
             log_dict = {"epoch": epoch + 1, "train/loss": mean_train_loss}
@@ -620,7 +627,7 @@ class TGNModel(BaseModel):
                 self.model.memory.restore_memory(self.best_train_memory)
         if created_run:
             run.finish()
-        
+
         return self
 
     @torch.no_grad()
@@ -735,13 +742,13 @@ class TGNModel(BaseModel):
 
         return predictions        
 
-    
+
     def load_checkpoint(self, path):
         return super().load_checkpoint(path)
     def save_checkpoint(self, path):
         return super().save_checkpoint(path)
     def suggest_additional_params(self):
             return {"n_epochs": int(self.best_epoch)}
-        
-    
-    
+
+
+
