@@ -133,9 +133,9 @@ def run_train(cfg, verbose: bool = True, test_mode: bool = False, skip_fit: bool
             fit_kwargs = {}
             if {"checkpoint_path", "resume_epoch"}.issubset(fit_parameters):
                 checkpoint_name = re.sub(r"\s+", "", str(cfg.get("checkpoint_name", "weights")))
-                checkpoint_path = Path(HydraConfig.get().runtime.output_dir) / f"{checkpoint_name}.pt"
+                checkpoint_path = Path(HydraConfig.get().runtime.output_dir) / f"{checkpoint_name}_refit.pt"
                 fit_kwargs["checkpoint_path"] = str(checkpoint_path)
-                fit_kwargs["resume_epoch"] = max(0, int(cfg.get("num", 0)))
+                fit_kwargs["resume_epoch"] = 0
             model.fit(train_dataset, None, **fit_kwargs)
 
     output_dir = Path(HydraConfig.get().runtime.output_dir)
