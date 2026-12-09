@@ -1,0 +1,253 @@
+"""DyGFormer adapter for the repository's temporal recommendation protocol."""
+import os
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn.functional as F
+from tqdm import tqdm
+
+from graphmixer.utils.DataLoader import Data
+from graphmixer.utils.utils import get_neighbor_sampler
+from src.models.dygformer import DyGFormer
+from src.models.graphmixer import GraphMixerModel
+from src.utils.clearml_logger import current_run, init_run
+
+
+class DyGFormerModel(GraphMixerModel):
+    def __init__(self, name="dygformer", time_feat_dim=32, channel_embedding_dim=32,
+                 patch_size=1, num_layers=2, num_heads=2, dropout=0.1,
+                 max_input_sequence_length=32, learning_rate=1e-4, batch_size=16,
+                 num_epochs=10, device="cpu", seed=0, node_feat_dim=64,
+                 edge_feat_dim=1, eval_item_batch_size=64, num_candidates=8,
+                 amp=False, patience=5, scheduler_factor=0.5, scheduler_patience=2):
+        super().__init__(name=name, time_feat_dim=time_feat_dim, num_layers=num_layers,
+                         dropout=dropout, learning_rate=learning_rate, batch_size=batch_size,
+                         num_epochs=num_epochs, device=device, seed=seed,
+                         node_feat_dim=node_feat_dim, edge_feat_dim=edge_feat_dim,
+                         eval_item_batch_size=eval_item_batch_size,
+                         num_candidates=num_candidates, amp=amp, patience=patience)
+        if patch_size < 1 or max_input_sequence_length < 2 or (4 * channel_embedding_dim) % num_heads:
+            raise ValueError("Invalid patch size, sequence length or attention heads")
+        self.channel_embedding_dim = channel_embedding_dim
+        self.patch_size = patch_size
+        self.num_heads = num_heads
+        self.max_input_sequence_length = max_input_sequence_length
+        self.scheduler_factor = scheduler_factor
+        self.scheduler_patience = scheduler_patience
+        self.scheduler = None
+        self._checkpoint = None
+
+    def _graph(self, frame, cache_bytes=0):
+        frame = frame.sort_values("timestamp", kind="mergesort").reset_index(drop=True)
+        data = Data(
+            src_node_ids=frame.user_id.to_numpy(np.int64) + 1,
+            dst_node_ids=frame.item_id.to_numpy(np.int64) + self.n_users + 1,
+            node_interact_times=frame.timestamp.to_numpy(np.float64),
+            edge_ids=np.arange(1, len(frame) + 1, dtype=np.int64),
+            labels=np.ones(len(frame), dtype=np.float32),
+        )
+        sampler = get_neighbor_sampler(data, sample_neighbor_strategy="recent", seed=self.seed,
+                                       preserve_timestamp_precision=self.dataset_name == "LastFM",
+                                       max_node_id=self.n_users + self.n_items,
+                                       cache_max_bytes=cache_bytes)
+        edges = np.zeros((len(frame) + 1, self.edge_feat_dim), dtype=np.float32)
+        edges[1:, 0] = 1
+        return data, sampler, edges
+
+    def _scores(self, users, items, times):
+        src, dst = self.model.compute_src_dst_node_temporal_embeddings(users, items, times)
+        if src.shape != dst.shape or src.shape != (len(users), self.node_feat_dim):
+            raise RuntimeError(f"Unexpected DyGFormer embedding shapes: {src.shape}, {dst.shape}")
+        return (src * dst).sum(dim=-1)
+
+    def fit(self, train_dataset, val_dataset=None, metrics=None, max_top_n=20,
+            checkpoint_path=None, resume_epoch=0, init_checkpoint_path=None):
+        self.dataset_name = train_dataset.name
+        self.n_users, self.n_items = train_dataset.n_users, train_dataset.n_items
+        self._evaluation_cache.clear()
+        self.rng = np.random.RandomState(self.seed)
+        torch.manual_seed(self.seed)
+        frame = train_dataset._df
+        self.train_data, self.train_neighbor_sampler, edges = self._graph(frame)
+        nodes = self.rng.normal(size=(self.n_users + self.n_items + 1, self.node_feat_dim)).astype(np.float32)
+        nodes[0] = 0
+        self.model = DyGFormer(nodes, edges, self.train_neighbor_sampler,
+                               time_feat_dim=self.time_feat_dim,
+                               channel_embedding_dim=self.channel_embedding_dim,
+                               patch_size=self.patch_size, num_layers=self.num_layers,
+                               num_heads=self.num_heads, dropout=self.dropout,
+                               max_input_sequence_length=self.max_input_sequence_length,
+                               device=str(self.device)).to(self.device)
+        if init_checkpoint_path is not None:
+            initial = torch.load(init_checkpoint_path, map_location="cpu", weights_only=False)
+            self.model.load_state_dict(initial.get("best_state_dict") or initial.get("model", initial))
+        self.train_edge_raw_features = self.model.edge_raw_features
+        self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=self.learning_rate, weight_decay=1e-2)
+        self.scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+            self.optimizer, mode="max" if val_dataset is not None else "min",
+            factor=self.scheduler_factor, patience=self.scheduler_patience)
+        self.best_epoch, self.best_val_ndcg = 0, -np.inf
+        self.best_state_dict = None
+        patience_counter = 0
+        start_epoch = 0
+        if resume_epoch:
+            if checkpoint_path is None:
+                raise ValueError("resume_epoch requires checkpoint_path")
+            state = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+            if "model" in state:
+                weights = state["model"]
+                if resume_epoch >= self.num_epochs:
+                    weights = state.get("best_state_dict") or weights
+                self.model.load_state_dict(weights)
+                if resume_epoch < self.num_epochs:
+                    self.optimizer.load_state_dict(state["optimizer"])
+                    self.scheduler.load_state_dict(state["scheduler"])
+                    self.rng.set_state(state["rng"])
+                    self.best_epoch = state.get("best_epoch", 0)
+                    self.best_val_ndcg = state.get("best_val_ndcg", -np.inf)
+                    self.best_state_dict = state.get("best_state_dict")
+                    patience_counter = state.get("patience_counter", 0)
+                    start_epoch = state["epoch"]
+                else:
+                    start_epoch = self.num_epochs
+            else:
+                self.model.load_state_dict(state)
+                start_epoch = resume_epoch
+        run = current_run()
+        own_run = run is None
+        if own_run and start_epoch < self.num_epochs:
+            run = init_run(project=os.getenv("CLEARML_PROJECT", "recsys-btl"),
+                           name=os.getenv("CLEARML_TASK_NAME", f"dygformer-{train_dataset.name}"),
+                           config={"model": self.name, "dataset": train_dataset.name,
+                                   "batch_size": self.batch_size, "num_candidates": self.num_candidates,
+                                   "num_epochs": self.num_epochs, "learning_rate": self.learning_rate,
+                                   "max_input_sequence_length": self.max_input_sequence_length,
+                                   "patch_size": self.patch_size, "num_heads": self.num_heads,
+                                   "channel_embedding_dim": self.channel_embedding_dim,
+                                   "time_feat_dim": self.time_feat_dim, "node_feat_dim": self.node_feat_dim,
+                                   "num_layers": self.num_layers, "dropout": self.dropout,
+                                   "patience": self.patience, "scheduler_factor": self.scheduler_factor,
+                                   "scheduler_patience": self.scheduler_patience,
+                                   "device": str(self.device), "seed": self.seed})
+        indices = np.arange(self.train_data.num_interactions)
+        allow_repeats = self.dataset_name == "LastFM"
+        for epoch in range(start_epoch, self.num_epochs):
+            self.model.train()
+            self.model.set_neighbor_sampler(self.train_neighbor_sampler)
+            self.model.edge_raw_features = self.train_edge_raw_features
+            self.rng.shuffle(indices)
+            losses = []
+            seen = None if allow_repeats else np.zeros((self.n_users + 1, self.n_items), dtype=bool)
+            for start in tqdm(range(0, len(indices), self.batch_size), desc=f"Epoch {epoch + 1}/{self.num_epochs}"):
+                ix = indices[start:start + self.batch_size]
+                users = self.train_data.src_node_ids[ix]
+                positive = self.train_data.dst_node_ids[ix]
+                times = self.train_data.node_interact_times[ix]
+                negatives = self._sample_negative_items(users, positive - self.n_users - 1,
+                                                        seen, allow_repeats) + self.n_users + 1
+                width = negatives.shape[1]
+                with torch.autocast("cuda", enabled=self.amp_enabled):
+                    pos_scores = self._scores(users, positive, times)
+                    neg_scores = self._scores(np.repeat(users, width), negatives.ravel(),
+                                              np.repeat(times, width)).reshape(len(ix), width)
+                    loss = F.softplus(neg_scores - pos_scores[:, None]).mean()
+                self.optimizer.zero_grad(set_to_none=True)
+                self.scaler.scale(loss).backward()
+                self.scaler.step(self.optimizer)
+                self.scaler.update()
+                losses.append(float(loss.detach()))
+            mean_loss = float(np.mean(losses))
+            report = {"epoch": epoch + 1, "loss": mean_loss}
+            if val_dataset is not None and metrics is not None:
+                predictions = self.predict(val_dataset, max_top_n)
+                users = val_dataset.get_holdout_users()
+                values = metrics(predictions[users], val_dataset.get_holdout_array()[users])
+                report.update({f"val/{key}": float(value) for key, value in values.items()})
+                ndcg = float(values["ndcg@20"])
+                self.scheduler.step(ndcg)
+                if ndcg > self.best_val_ndcg:
+                    self.best_val_ndcg, self.best_epoch = ndcg, epoch + 1
+                    self.best_state_dict = {k: v.detach().cpu().clone() for k, v in self.model.state_dict().items()}
+                    patience_counter = 0
+                else:
+                    patience_counter += 1
+                report["val/patience"] = patience_counter
+            else:
+                self.scheduler.step(mean_loss)
+                self.best_epoch = epoch + 1
+            report["lr"] = self.optimizer.param_groups[0]["lr"]
+            if run is not None:
+                run.log(report)
+            if checkpoint_path is not None:
+                self.save_checkpoint(checkpoint_path, epoch + 1, patience_counter)
+            if val_dataset is not None and patience_counter >= self.patience:
+                break
+        if self.best_state_dict is not None and val_dataset is not None:
+            self.model.load_state_dict(self.best_state_dict)
+        if own_run and run is not None:
+            run.finish()
+        return self
+
+    def save_checkpoint(self, path, epoch=None, patience_counter=0):
+        state = {"model": self.model.state_dict(), "optimizer": self.optimizer.state_dict(),
+                 "scheduler": self.scheduler.state_dict(), "rng": self.rng.get_state(),
+                 "epoch": epoch if epoch is not None else self.best_epoch,
+                 "best_epoch": self.best_epoch, "best_val_ndcg": self.best_val_ndcg,
+                 "best_state_dict": self.best_state_dict,
+                 "patience_counter": patience_counter}
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(f".{path.name}.tmp")
+        torch.save(state, temporary)
+        os.replace(temporary, path)
+
+    @torch.no_grad()
+    def predict(self, dataset, top_n, split=None, prediction_cache=None):
+        self.model.eval()
+        predictions = np.zeros((dataset.n_users, top_n), dtype=np.int64)
+        key = ("test", dataset.name) if dataset._split == "test" else (id(dataset), dataset._split)
+        cached = self._evaluation_cache.get(key)
+        if cached is None:
+            parts = [dataset._df_train, dataset._df_val]
+            if dataset._split == "test":
+                parts.append(dataset._df_test)
+            history = pd.concat(parts, ignore_index=True).sort_values("timestamp", kind="mergesort")
+            _, sampler, edges = self._graph(history, cache_bytes=64 * 1024 * 1024 if dataset._split == "val" else 0)
+            by_user = {int(uid): (group.timestamp.to_numpy(np.float64), group.item_id.to_numpy(np.int64))
+                       for uid, group in history.groupby("user_id", sort=False)}
+            cached = (sampler, torch.from_numpy(edges).to(self.device), by_user)
+            self._evaluation_cache[key] = cached
+        sampler, edges, by_user = cached
+        self.model.set_neighbor_sampler(sampler)
+        self.model.edge_raw_features = edges
+        item_nodes = np.arange(self.n_items, dtype=np.int64) + self.n_users + 1
+        for row in tqdm(dataset._holdout_df[["user_id", "timestamp"]].itertuples(index=False),
+                        total=len(dataset._holdout_df), desc=f"Predict {dataset._split}"):
+            user, timestamp = int(row.user_id), float(row.timestamp)
+            prediction_key = (user, timestamp)
+            if prediction_cache is not None and prediction_key in prediction_cache:
+                predictions[user] = prediction_cache[prediction_key]
+                continue
+            scores = torch.empty(self.n_items, dtype=torch.float32, device=self.device)
+            for start in range(0, self.n_items, self.eval_item_batch_size):
+                end = min(start + self.eval_item_batch_size, self.n_items)
+                size = end - start
+                scores[start:end] = self._scores(np.full(size, user + 1, dtype=np.int64),
+                                                 item_nodes[start:end],
+                                                 np.full(size, timestamp, dtype=np.float64)).float()
+            if dataset.name != "LastFM":
+                times, items = by_user[user]
+                seen = items[:np.searchsorted(times, timestamp, side="left")].copy()
+                scores[torch.as_tensor(seen, dtype=torch.long, device=self.device)] = -torch.inf
+            top = torch.topk(scores, k=top_n).indices.cpu().numpy()
+            predictions[user] = top
+            if prediction_cache is not None:
+                prediction_cache[prediction_key] = top
+        return predictions
+
+    def load_checkpoint(self, path):
+        state = torch.load(path, map_location="cpu", weights_only=False)
+        self.model.load_state_dict(state.get("model", state))
+        return self

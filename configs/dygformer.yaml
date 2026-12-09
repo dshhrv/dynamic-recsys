@@ -1,0 +1,17 @@
+defaults:
+  - dataset: MovieLens-1M
+  - model: dygformer
+  - metrics: base
+  - _self_
+
+hydra:
+  run:
+    dir: outputs/${now:%Y-%m-%d}/${model.name}__${dataset.name}__${now:%H-%M-%S}
+seed: 42
+max_top_n: 20
+checkpoint_name: weights
+num: 0
+refit: true
+test_only: false
+refit_and_test: false
+load_checkpoint_path: null

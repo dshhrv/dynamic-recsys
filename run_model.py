@@ -2,6 +2,7 @@ import json
 import inspect
 from pathlib import Path
 import re
+import shutil
 
 import hydra
 from hydra.core.hydra_config import HydraConfig
@@ -34,8 +35,8 @@ def main(cfg):
     if test_only:
         if not cfg.get("load_checkpoint_path"):
             raise ValueError("test_only requires load_checkpoint_path.")
-        if cfg.model.name != "tgn":
-            raise ValueError("test_only checkpoint loading is currently supported for TGN only.")
+        if cfg.model.name not in ("tgn", "dygformer"):
+            raise ValueError("test_only checkpoint loading is supported for TGN and DyGFormer.")
 
     if test_only or refit_and_test:
         test_metrics = run_train(cfg, test_mode=True, skip_fit=test_only)
@@ -44,6 +45,16 @@ def main(cfg):
         return
 
     val_metrics = run_train(cfg, test_mode=False)
+
+    if not cfg.get("refit", True):
+        if cfg.model.name == "dygformer":
+            checkpoint_name = re.sub(r"\s+", "", str(cfg.get("checkpoint_name", "weights")))
+            cfg.load_checkpoint_path = str(Path(HydraConfig.get().runtime.output_dir) / f"{checkpoint_name}.pt")
+            test_metrics = run_train(cfg, test_mode=True, skip_fit=True)
+            val_metrics.update(test_metrics)
+        output_dir = Path(HydraConfig.get().runtime.output_dir)
+        save_metrics(val_metrics, output_dir)
+        return
 
     if "additional_cfg_params" in val_metrics:
         for key, value in val_metrics["additional_cfg_params"].items():
@@ -79,16 +90,6 @@ def run_train(cfg, verbose: bool = True, test_mode: bool = False, skip_fit: bool
             merge_train_val=test_mode,
             holdout_filename="holdout_validation.csv",
         )
-    else:
-        eval_datasets = [
-            instantiate(
-                cfg.dataset,
-                split="test",
-                merge_train_val=test_mode,
-                holdout_filename=f"holdout_test_{holdout_id}.csv",
-            )
-            for holdout_id in range(num_seeds)
-        ]
 
     metrics = Summarizer([
         instantiate(metric_cfg, n_items=train_dataset.n_items) for metric_cfg in cfg.metrics
@@ -109,6 +110,14 @@ def run_train(cfg, verbose: bool = True, test_mode: bool = False, skip_fit: bool
             checkpoint_name = re.sub(r"\s+", "", str(cfg.get("checkpoint_name", "weights")))
             checkpoint_path = Path(HydraConfig.get().runtime.output_dir) / f"{checkpoint_name}.pt"
             resume_epoch = max(0, int(cfg.get("num", 0)))
+            if cfg.model.name == "dygformer" and cfg.get("load_checkpoint_path"):
+                load_path = Path(cfg.load_checkpoint_path).expanduser().resolve()
+                if not load_path.is_file():
+                    raise FileNotFoundError(f"Model checkpoint not found: {load_path}")
+                if load_path != checkpoint_path.resolve():
+                    shutil.copy2(load_path, checkpoint_path)
+                if resume_epoch == 0:
+                    resume_epoch = 1
             fit_kwargs["checkpoint_path"] = str(checkpoint_path)
             fit_kwargs["resume_epoch"] = resume_epoch
         model.fit(train_dataset, eval_dataset, **fit_kwargs)
@@ -120,17 +129,19 @@ def run_train(cfg, verbose: bool = True, test_mode: bool = False, skip_fit: bool
             load_path = Path(cfg.load_checkpoint_path).expanduser().resolve()
             if not load_path.is_file():
                 raise FileNotFoundError(f"Model checkpoint not found: {load_path}")
-            # TGN.fit() loads weights for a nonzero resume_epoch. Setting it to
-            # n_epochs initializes the model but skips every training epoch.
+            # A completed epoch count initializes the model without training.
+            completed_epochs = int(cfg.model.num_epochs if cfg.model.name == "dygformer" else cfg.model.n_epochs)
             model.fit(
                 train_dataset,
                 None,
                 checkpoint_path=str(load_path),
-                resume_epoch=int(cfg.model.n_epochs),
+                resume_epoch=completed_epochs,
             )
         else:
             fit_parameters = inspect.signature(model.fit).parameters
             fit_kwargs = {}
+            if cfg.model.name == "dygformer" and cfg.get("load_checkpoint_path"):
+                fit_kwargs["init_checkpoint_path"] = str(Path(cfg.load_checkpoint_path).expanduser().resolve())
             if {"checkpoint_path", "resume_epoch"}.issubset(fit_parameters):
                 checkpoint_name = re.sub(r"\s+", "", str(cfg.get("checkpoint_name", "weights")))
                 checkpoint_path = Path(HydraConfig.get().runtime.output_dir) / f"{checkpoint_name}_refit.pt"
@@ -157,23 +168,10 @@ def run_train(cfg, verbose: bool = True, test_mode: bool = False, skip_fit: bool
             ).items()
         }
     else:
-        if hasattr(model, "predict_many_test_holdouts"):
-            predictions = model.predict_many_test_holdouts(eval_datasets, top_n=cfg.max_top_n)
-        else:
-            memory = getattr(getattr(model, "model", None), "memory", None)
-            base_memory = memory.backup_memory() if memory is not None else None
-            predictions = []
-            for eval_dataset in eval_datasets:
-                if base_memory is not None:
-                    memory.restore_memory(base_memory)
-                predictions.append(model.predict(eval_dataset, top_n=cfg.max_top_n))
-
-        if len(eval_datasets) == 0:
-            raise ValueError("No evaluation datasets provided for test mode.")
-
         holdout_metric_log = {}
         per_holdout_metrics = []
-        for holdout_id, (eval_dataset, preds) in enumerate(zip(eval_datasets, predictions)):
+
+        def record_holdout(holdout_id, eval_dataset, preds):
             holdout_users = eval_dataset.get_holdout_users()
             metric_values = metrics(
                 preds[holdout_users, :],
@@ -182,6 +180,25 @@ def run_train(cfg, verbose: bool = True, test_mode: bool = False, skip_fit: bool
             per_holdout_metrics.append(metric_values)
             holdout_metric_log[f"holdout_{holdout_id}"] = metric_values
 
+        memory = getattr(getattr(model, "model", None), "memory", None)
+        base_memory = memory.backup_memory() if memory is not None else None
+        accepts_cache = "prediction_cache" in inspect.signature(model.predict).parameters
+        prediction_cache = {} if accepts_cache else None
+        for holdout_id in range(num_seeds):
+            eval_dataset = instantiate(
+                cfg.dataset, split="test", merge_train_val=test_mode,
+                holdout_filename=f"holdout_test_{holdout_id}.csv",
+            )
+            if base_memory is not None:
+                memory.restore_memory(base_memory)
+            predict_kwargs = {"prediction_cache": prediction_cache} if accepts_cache else {}
+            preds = model.predict(eval_dataset, top_n=cfg.max_top_n, **predict_kwargs)
+            record_holdout(holdout_id, eval_dataset, preds)
+            del eval_dataset, preds
+
+        if not per_holdout_metrics:
+            raise ValueError("No evaluation datasets provided for test mode.")
+
         n_holdouts = len(per_holdout_metrics)
         aggregated_metrics = {}
         for metric_name in per_holdout_metrics[0].keys():
@@ -189,14 +206,17 @@ def run_train(cfg, verbose: bool = True, test_mode: bool = False, skip_fit: bool
             mean_value = float(np.mean(values))
             std_value = float(np.std(values, ddof=1)) if n_holdouts > 1 else 0.0
             if n_holdouts > 1:
-                ci_low, ci_high = stats.t.interval(
-                    0.95,
-                    df=n_holdouts - 1,
-                    loc=mean_value,
-                    scale=std_value / np.sqrt(n_holdouts),
-                )
-                ci_low = float(ci_low)
-                ci_high = float(ci_high)
+                if std_value == 0:
+                    ci_low = ci_high = mean_value
+                else:
+                    ci_low, ci_high = stats.t.interval(
+                        0.95,
+                        df=n_holdouts - 1,
+                        loc=mean_value,
+                        scale=std_value / np.sqrt(n_holdouts),
+                    )
+                    ci_low = float(ci_low)
+                    ci_high = float(ci_high)
             else:
                 ci_low = float(mean_value)
                 ci_high = float(mean_value)
