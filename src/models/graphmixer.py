@@ -1,4 +1,4 @@
-from src.base import BaseModel, save_weights
+from src.base import BaseModel
 from src.utils.clearml_logger import current_run, init_run
 import torch
 import torch.nn.functional as F
@@ -6,6 +6,7 @@ import random
 import numpy as np
 import pandas as pd
 import os
+from pathlib import Path
 
 from graphmixer.utils.DataLoader import Data
 from graphmixer.utils.utils import get_neighbor_sampler
@@ -66,6 +67,10 @@ class GraphMixerModel(BaseModel):
         self._evaluation_cache = {}
         self.model = None
         self.optimizer = None
+        self.scheduler = None
+        self._completed_epochs = 0
+        self._patience_counter = 0
+        self._train_indices = None
         self.n_users = 0
         self.n_items = 0
         self.eval_item_batch_size = eval_item_batch_size
@@ -187,10 +192,6 @@ class GraphMixerModel(BaseModel):
             num_channels=self.num_channels,
             device=str(self.device),
         ).to(self.device)
-        if resume_epoch and checkpoint_path is not None:
-            weights = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
-            weights.setdefault("node_raw_features", self.model.node_raw_features.detach().cpu())
-            self.model.load_state_dict(weights)
         self.train_edge_raw_features = self.model.edge_raw_features.clone()
 
         self.optimizer = torch.optim.AdamW(
@@ -199,9 +200,32 @@ class GraphMixerModel(BaseModel):
         )
         num_interactions = self.train_data.num_interactions
         indices = np.arange(num_interactions)
+        steps_per_epoch = (num_interactions + self.batch_size - 1) // self.batch_size
+        self.scheduler = torch.optim.lr_scheduler.OneCycleLR(
+            self.optimizer,
+            max_lr=self.learning_rate,
+            total_steps=max(1, self.num_epochs * steps_per_epoch),
+        )
         patience_counter = 0
+        start_epoch = resume_epoch
+        if resume_epoch and checkpoint_path is not None:
+            state = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+            self._restore_checkpoint(state)
+            if "model" in state:
+                indices = self._train_indices
+                patience_counter = self._patience_counter
+                start_epoch = self._completed_epochs
+            else:
+                self.scheduler = torch.optim.lr_scheduler.OneCycleLR(
+                    self.optimizer,
+                    max_lr=self.learning_rate,
+                    total_steps=max(1, (self.num_epochs - resume_epoch) * steps_per_epoch),
+                )
+        self._completed_epochs = start_epoch
+        self._patience_counter = patience_counter
+        self._train_indices = indices
 
-        for epoch in range(resume_epoch, self.num_epochs):
+        for epoch in range(start_epoch, self.num_epochs):
             seen_items_mask = None if allow_repeats else np.zeros((self.n_users + 1, self.n_items), dtype=bool)
             self.model.train()
             self.rng.shuffle(indices)
@@ -238,14 +262,17 @@ class GraphMixerModel(BaseModel):
                     loss = F.softplus(negative_scores - positive_scores.unsqueeze(1)).mean()
                 self.optimizer.zero_grad(set_to_none=True)
                 self.scaler.scale(loss).backward()
+                scale = self.scaler.get_scale()
                 self.scaler.step(self.optimizer)
                 self.scaler.update()
+                if self.scaler.get_scale() >= scale:
+                    self.scheduler.step()
                 with torch.no_grad():
                     self.model.node_raw_features[0].zero_()
                 epoch_loss_sum += loss.detach().float()
                 epoch_batches += 1
             mean_train_loss = (epoch_loss_sum / epoch_batches).item()
-            log_dict = {"epoch": epoch + 1, "loss": mean_train_loss}
+            log_dict = {"epoch": epoch + 1, "loss": mean_train_loss, "lr": self.optimizer.param_groups[0]["lr"]}
 
             if val_dataset is not None and metrics is not None:
                 val_predictions = self.predict(val_dataset, top_n=max_top_n, split="validation")
@@ -268,8 +295,10 @@ class GraphMixerModel(BaseModel):
                 self.model.train()
 
             run.log(log_dict)
+            self._completed_epochs = epoch + 1
+            self._patience_counter = patience_counter
             if checkpoint_path is not None:
-                save_weights(self.model, checkpoint_path)
+                self.save_checkpoint(checkpoint_path)
             print(f"Epoch {epoch + 1}/{self.num_epochs}, loss={mean_train_loss:.4f}")
             if val_dataset is not None and metrics is not None and patience_counter >= self.patience:
                 break
@@ -375,10 +404,55 @@ class GraphMixerModel(BaseModel):
         ]
 
     def load_checkpoint(self, path):
-        return super().load_checkpoint(path)
+        state = torch.load(path, map_location="cpu", weights_only=False)
+        self._restore_checkpoint(state)
+        return self
+
+    def _restore_checkpoint(self, state):
+        weights = state.get("model", state)
+        weights.setdefault("node_raw_features", self.model.node_raw_features.detach().cpu())
+        self.model.load_state_dict(weights)
+        if "model" in state and self.optimizer is not None:
+            self.optimizer.load_state_dict(state["optimizer"])
+            self.scheduler.load_state_dict(state["scheduler"])
+            self.scaler.load_state_dict(state["scaler"])
+            self.rng.set_state(state["rng"])
+            self._train_indices = state["indices"]
+            torch.set_rng_state(state["torch_rng"])
+            if self.device.type == "cuda" and "cuda_rng" in state:
+                torch.cuda.set_rng_state(state["cuda_rng"], self.device)
+            if self.device.type == "mps" and "mps_rng" in state:
+                torch.mps.set_rng_state(state["mps_rng"])
+            self.best_epoch = state["best_epoch"]
+            self.best_val_ndcg = state["best_val_ndcg"]
+            self.best_state_dict = state["best_state_dict"]
+            self._patience_counter = state["patience_counter"]
+            self._completed_epochs = state["epoch"]
 
     def save_checkpoint(self, path):
-        return super().save_checkpoint(path)
+        state = {
+            "model": self.model.state_dict(),
+            "optimizer": self.optimizer.state_dict(),
+            "scheduler": self.scheduler.state_dict(),
+            "scaler": self.scaler.state_dict(),
+            "rng": self.rng.get_state(),
+            "indices": self._train_indices,
+            "torch_rng": torch.get_rng_state(),
+            "epoch": self._completed_epochs,
+            "best_epoch": self.best_epoch,
+            "best_val_ndcg": self.best_val_ndcg,
+            "best_state_dict": self.best_state_dict,
+            "patience_counter": self._patience_counter,
+        }
+        if self.device.type == "cuda":
+            state["cuda_rng"] = torch.cuda.get_rng_state(self.device)
+        if self.device.type == "mps":
+            state["mps_rng"] = torch.mps.get_rng_state()
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary_path = path.with_name(f".{path.name}.tmp")
+        torch.save(state, temporary_path)
+        os.replace(temporary_path, path)
 
     
     def suggest_additional_params(self):
