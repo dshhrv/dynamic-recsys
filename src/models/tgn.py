@@ -34,7 +34,7 @@ class TGNModel(BaseModel):
         use_memory=True,
         message_dim=100,
         num_candidates=128,
-        loss_type="bpr",
+        loss_type="fce",
         item_chunk_size=128,
         backprop_every=32,
         patience=10,

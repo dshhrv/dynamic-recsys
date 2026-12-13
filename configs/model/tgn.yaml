@@ -24,4 +24,4 @@ n_valid: 5
 edge: null
 device: mps
 seed: 0
-loss_type: bpr
+loss_type: fce
