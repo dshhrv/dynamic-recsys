@@ -3,7 +3,7 @@ _target_: src.models.tgn.TGNModel
 name: tgn
 memory_dim: 64
 n_degree: 10
-n_epochs: 40
+n_epochs: 50
 batch_size: 256
 memory_batch_size: 256
 aggregator: mean
@@ -24,4 +24,4 @@ n_valid: 5
 edge: null
 device: mps
 seed: 0
-loss_type: fce
+loss_type: bpr

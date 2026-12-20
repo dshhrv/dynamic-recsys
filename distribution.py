@@ -9,7 +9,7 @@ import pandas as pd
 
 
 batch_size = 256
-data_path = Path("data/LastFM/train.csv")
+data_path = Path("data/MovieLens-1M/train.csv")
 output_path = Path("distribution_ml1m.png")
 table_path = Path("exact_user_batch_message_counts.csv")
 

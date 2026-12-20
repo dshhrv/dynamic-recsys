@@ -1,4 +1,3 @@
-"""DyGFormer adapter for the repository's temporal recommendation protocol."""
 import os
 from pathlib import Path
 
