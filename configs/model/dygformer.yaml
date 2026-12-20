@@ -2,7 +2,7 @@ _target_: src.models.dygformer_r.DyGFormerModel
 name: dygformer
 time_feat_dim: 32
 channel_embedding_dim: 32
-patch_size: 8
+patch_size: 16
 num_layers: 2
 num_heads: 2
 dropout: 0.1
