@@ -1,8 +1,8 @@
-_target_: src.models.dygformer_recsys.DyGFormerModel
+_target_: src.models.dygformer_r.DyGFormerModel
 name: dygformer
 time_feat_dim: 32
 channel_embedding_dim: 32
-patch_size: 1
+patch_size: 8
 num_layers: 2
 num_heads: 2
 dropout: 0.1
@@ -11,8 +11,6 @@ learning_rate: 0.0001
 batch_size: 200
 num_epochs: 10
 patience: 5
-scheduler_factor: 0.5
-scheduler_patience: 2
 device: cpu
 amp: false
 seed: 0
