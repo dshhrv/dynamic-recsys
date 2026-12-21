@@ -59,12 +59,16 @@ class DyGFormerModel(BaseModel):
 
     def _sample_negative_items(self, users, positive_item_ids, seen_items_mask, allow_repeats=False):
         shape = (len(users), self.num_candidates)
+
         if allow_repeats:
             sampled = self.rng.randint(0, self.n_items - 1, size=shape)
             return sampled + (sampled >= positive_item_ids[:, None])
+
         result = np.empty(shape, dtype=np.int64)
+
         for row, (user, positive) in enumerate(zip(users, positive_item_ids)):
-            excluded = seen_items_mask[user].copy()
+            user_id = user - 1
+            excluded = seen_items_mask[user_id].copy()
             excluded[positive] = True
             available = np.flatnonzero(~excluded)
 
@@ -73,7 +77,9 @@ class DyGFormerModel(BaseModel):
                 size=self.num_candidates,
                 replace=False
             )
-            seen_items_mask[user, positive] = True
+
+            seen_items_mask[user_id, positive] = True
+
         return result
 
     def _graph(self, frame, cache_bytes=0):
@@ -178,12 +184,13 @@ class DyGFormerModel(BaseModel):
             indices = state.get("indices", indices)
         self._train_indices = indices
         allow_repeats = self.dataset_name == "LastFM"
-        seen = None
-        if not allow_repeats:
-            seen = np.zeros((self.n_users, self.n_items), dtype=bool)
+        
         for epoch in range(start_epoch, self.num_epochs):
             self.model.train()
             self.model.set_neighbor_sampler(self.train_neighbor_sampler)
+            seen = None
+            if not allow_repeats:
+                seen = np.zeros((self.n_users, self.n_items), dtype=bool)
             losses = []
             for start in tqdm(range(0, len(indices), self.batch_size), desc=f"Epoch {epoch + 1}/{self.num_epochs}"):
                 ix = indices[start:start + self.batch_size]
