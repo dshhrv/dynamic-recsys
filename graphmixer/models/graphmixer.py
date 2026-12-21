@@ -2,8 +2,8 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from graphmixer.models.modules import TimeEncoder
-from graphmixer.utils.utils import NeighborSampler
+from temporal_shared.time_encoder import TimeEncoder
+from temporal_shared.sampler import NeighborSampler
 
 
 class GraphMixer(nn.Module):

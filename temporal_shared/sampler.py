@@ -7,7 +7,7 @@ import torch
 import torch.nn as nn
 from numba import njit, prange
 
-from graphmixer.utils.DataLoader import Data
+from temporal_shared.data import Data
 
 
 @njit(parallel=True)

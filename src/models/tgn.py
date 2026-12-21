@@ -54,8 +54,6 @@ class TGNModel(BaseModel):
         self.n_epochs = n_epochs
         self.batch_size = int(batch_size)
         self.memory_batch_size = int(memory_batch_size)
-        if self.memory_batch_size <= 0 or self.batch_size <= 0:
-            raise ValueError("batch_size and memory_batch_size must be positive")
         self.use_window = bool(use_window)
         self.window_batches = int(window_batches)
         if self.use_window:
@@ -64,12 +62,7 @@ class TGNModel(BaseModel):
             self.gradient_accumulation_steps = (
                 self.batch_size // self.memory_batch_size
             )
-        # self.backprop_every = int(backprop_every)
-        if self.use_window:
-            if self.window_batches <= 0:
-                raise ValueError("window_batches must be positive")
-        elif self.batch_size % self.memory_batch_size:
-            raise ValueError("batch_size must be a multiple of memory_batch_size")
+        self.backprop_every = int(backprop_every)
         self.learning_rate = 3e-4
         self.device = torch.device(device)
         self.seed = int(seed)
@@ -548,7 +541,6 @@ class TGNModel(BaseModel):
                         )
             train_progress.close()
             mean_train_loss = (epoch_loss / num_interactions).item()
-            # Full-epoch activation checkpointing disabled; use the loop above.
             # self.optimizer.zero_grad(set_to_none=True)
             # state = self.model.initialize_memory()
             # if self.loss_type == "bpr":

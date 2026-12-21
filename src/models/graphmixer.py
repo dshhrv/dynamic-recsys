@@ -8,10 +8,10 @@ import pandas as pd
 import os
 from pathlib import Path
 
-from graphmixer.utils.DataLoader import Data
-from graphmixer.utils.utils import get_neighbor_sampler
+from temporal_shared.data import Data
+from temporal_shared.sampler import get_neighbor_sampler
 from graphmixer.models.graphmixer import GraphMixer
-from graphmixer.utils.utils import NeighborSampler
+from temporal_shared.sampler import NeighborSampler
 from tqdm import tqdm
 
 class GraphMixerModel(BaseModel):

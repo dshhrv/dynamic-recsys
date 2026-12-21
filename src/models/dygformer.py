@@ -1,40 +1,27 @@
+import os
+from pathlib import Path
+
 import numpy as np
+import pandas as pd
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
-from torch.nn import MultiheadAttention
+from tqdm import tqdm
 
-from graphmixer.models.modules import TimeEncoder
-from graphmixer.utils.utils import NeighborSampler
+from src.base import BaseModel
+from src.utils.clearml_logger import current_run, init_run
+from temporal_shared.data import Data
+from temporal_shared.sampler import get_neighbor_sampler
+from dygformer.model.dygformer import DyGFormer
 
 
-class DyGFormer(nn.Module):
-
-    def __init__(self, node_raw_features: np.ndarray, edge_raw_features: np.ndarray, neighbor_sampler: NeighborSampler,
-                 time_feat_dim: int, channel_embedding_dim: int, patch_size: int = 1, num_layers: int = 2, num_heads: int = 2,
-                 dropout: float = 0.1, max_input_sequence_length: int = 512, device: str = 'cpu'):
-        """
-        DyGFormer model.
-        :param node_raw_features: ndarray, shape (num_nodes + 1, node_feat_dim)
-        :param edge_raw_features: ndarray, shape (num_edges + 1, edge_feat_dim)
-        :param neighbor_sampler: neighbor sampler
-        :param time_feat_dim: int, dimension of time features (encodings)
-        :param channel_embedding_dim: int, dimension of each channel embedding
-        :param patch_size: int, patch size
-        :param num_layers: int, number of transformer layers
-        :param num_heads: int, number of attention heads
-        :param dropout: float, dropout rate
-        :param max_input_sequence_length: int, maximal length of the input sequence for each node
-        :param device: str, device
-        """
-        super(DyGFormer, self).__init__()
-
-        self.node_raw_features = torch.from_numpy(node_raw_features.astype(np.float32)).to(device)
-        self.edge_raw_features = torch.from_numpy(edge_raw_features.astype(np.float32)).to(device)
-
-        self.neighbor_sampler = neighbor_sampler
-        self.node_feat_dim = self.node_raw_features.shape[1]
-        self.edge_feat_dim = self.edge_raw_features.shape[1]
+class DyGFormerModel(BaseModel):
+    def __init__(self, name="dygformer", time_feat_dim=32, channel_embedding_dim=32,
+                 patch_size=1, num_layers=2, num_heads=2, dropout=0.1,
+                 max_input_sequence_length=32, learning_rate=1e-4, batch_size=16,
+                 num_epochs=10, device="cpu", seed=0, node_feat_dim=64,
+                 edge_feat_dim=1, eval_item_batch_size=64, num_candidates=8,
+                 amp=False, patience=5):
+        super().__init__(name)
         self.time_feat_dim = time_feat_dim
         self.channel_embedding_dim = channel_embedding_dim
         self.patch_size = patch_size
@@ -42,420 +29,285 @@ class DyGFormer(nn.Module):
         self.num_heads = num_heads
         self.dropout = dropout
         self.max_input_sequence_length = max_input_sequence_length
-        self.device = device
+        self.learning_rate = learning_rate
+        self.batch_size = batch_size
+        self.num_epochs = num_epochs
+        self.seed = seed
+        self.node_feat_dim = node_feat_dim
+        self.edge_feat_dim = edge_feat_dim
+        self.eval_item_batch_size = eval_item_batch_size
+        self.num_candidates = num_candidates
+        self.amp = bool(amp)
+        self.patience = max(1, int(patience))
+        if device == "cuda" and not torch.cuda.is_available():
+            device = "cpu"
+        elif device == "mps" and not torch.backends.mps.is_available():
+            device = "cpu"
+        self.device = torch.device(device)
+        self.amp_enabled = self.amp and self.device.type == "cuda"
+        self.scaler = torch.amp.GradScaler("cuda", enabled=self.amp_enabled)
+        self.rng = np.random.RandomState(self.seed)
+        self._evaluation_cache = {}
+        self.model = None
+        self.optimizer = None
+        self.scheduler = None
+        self.n_users = 0
+        self.n_items = 0
+        self.best_epoch = self.num_epochs
+        self.best_val_ndcg = -np.inf
+        self.best_state_dict = None
 
-        self.time_encoder = TimeEncoder(time_dim=time_feat_dim)
+    def _sample_negative_items(self, users, positive_item_ids, seen_items_mask, allow_repeats=False):
+        shape = (len(users), self.num_candidates)
+        if allow_repeats:
+            sampled = self.rng.randint(0, self.n_items - 1, size=shape)
+            return sampled + (sampled >= positive_item_ids[:, None])
+        sampled = self.rng.randint(0, self.n_items, size=shape)
+        collisions = (sampled == positive_item_ids[:, None]) | seen_items_mask[users[:, None], sampled]
+        while collisions.any():
+            sampled[collisions] = self.rng.randint(0, self.n_items, size=int(collisions.sum()))
+            collisions = (sampled == positive_item_ids[:, None]) | seen_items_mask[users[:, None], sampled]
+        seen_items_mask[users, positive_item_ids] = True
+        return sampled
 
-        self.neighbor_co_occurrence_feat_dim = self.channel_embedding_dim
-        self.neighbor_co_occurrence_encoder = NeighborCooccurrenceEncoder(neighbor_co_occurrence_feat_dim=self.neighbor_co_occurrence_feat_dim, device=self.device)
+    def _graph(self, frame, cache_bytes=0):
+        frame = frame.sort_values("timestamp", kind="mergesort").reset_index(drop=True)
+        data = Data(
+            src_node_ids=frame.user_id.to_numpy(np.int64) + 1,
+            dst_node_ids=frame.item_id.to_numpy(np.int64) + self.n_users + 1,
+            node_interact_times=frame.timestamp.to_numpy(np.float64),
+            edge_ids=np.arange(1, len(frame) + 1, dtype=np.int64),
+            labels=np.ones(len(frame), dtype=np.float32),
+        )
+        sampler = get_neighbor_sampler(data, sample_neighbor_strategy="recent", seed=self.seed,
+                                       preserve_timestamp_precision=True,
+                                       max_node_id=self.n_users + self.n_items,
+                                       cache_max_bytes=cache_bytes)
+        edges = np.zeros((len(frame) + 1, self.edge_feat_dim), dtype=np.float32)
+        edges[1:, 0] = 1
+        return data, sampler, edges
 
-        self.projection_layer = nn.ModuleDict({
-            'node': nn.Linear(in_features=self.patch_size * self.node_feat_dim, out_features=self.channel_embedding_dim, bias=True),
-            'edge': nn.Linear(in_features=self.patch_size * self.edge_feat_dim, out_features=self.channel_embedding_dim, bias=True),
-            'time': nn.Linear(in_features=self.patch_size * self.time_feat_dim, out_features=self.channel_embedding_dim, bias=True),
-            'neighbor_co_occurrence': nn.Linear(in_features=self.patch_size * self.neighbor_co_occurrence_feat_dim, out_features=self.channel_embedding_dim, bias=True)
-        })
+    def _scores(self, users, items, times):
+        src, dst = self.model.compute_src_dst_node_temporal_embeddings(users, items, times)
+        return (src * dst).sum(dim=-1)
 
-        self.num_channels = 4
+    def fit(self, train_dataset, val_dataset=None, metrics=None, max_top_n=20,
+            checkpoint_path=None, resume_epoch=0, init_checkpoint_path=None):
+        self.dataset_name = train_dataset.name
+        self.n_users, self.n_items = train_dataset.n_users, train_dataset.n_items
+        self._evaluation_cache.clear()
+        self.rng = np.random.RandomState(self.seed)
+        torch.manual_seed(self.seed)
+        frame = train_dataset._df
+        self.train_data, self.train_neighbor_sampler, edges = self._graph(frame)
+        nodes = self.rng.normal(size=(self.n_users + self.n_items + 1, self.node_feat_dim)).astype(np.float32)
+        nodes[0] = 0
+        self.model = DyGFormer(nodes, edges, self.train_neighbor_sampler,
+                               time_feat_dim=self.time_feat_dim,
+                               channel_embedding_dim=self.channel_embedding_dim,
+                               patch_size=self.patch_size, num_layers=self.num_layers,
+                               num_heads=self.num_heads, dropout=self.dropout,
+                               max_input_sequence_length=self.max_input_sequence_length,
+                               device=str(self.device)).to(self.device)
+        if init_checkpoint_path is not None:
+            initial = torch.load(init_checkpoint_path, map_location="cpu", weights_only=False)
+            self.model.load_state_dict(initial.get("best_state_dict") or initial.get("model", initial))
+        self.train_edge_raw_features = self.model.edge_raw_features
+        self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=self.learning_rate, weight_decay=1e-2)
+        steps_per_epoch = (self.train_data.num_interactions + self.batch_size - 1) // self.batch_size
+        self.scheduler = torch.optim.lr_scheduler.OneCycleLR(
+            self.optimizer, max_lr=self.learning_rate,
+            total_steps=max(1, self.num_epochs * steps_per_epoch))
+        self.best_epoch, self.best_val_ndcg = 0, -np.inf
+        self.best_state_dict = None
+        patience_counter = 0
+        start_epoch = 0
+        if resume_epoch:
+            state = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+            if "model" in state:
+                weights = state["model"]
+                if resume_epoch >= self.num_epochs:
+                    weights = state.get("best_state_dict") or weights
+                self.model.load_state_dict(weights)
+                if resume_epoch < self.num_epochs:
+                    self.optimizer.load_state_dict(state["optimizer"])
+                    if "total_steps" in state["scheduler"]:
+                        self.scheduler.load_state_dict(state["scheduler"])
+                    else:
+                        self.scheduler = torch.optim.lr_scheduler.OneCycleLR(
+                            self.optimizer, max_lr=self.learning_rate,
+                            total_steps=max(1, (self.num_epochs - state["epoch"]) * steps_per_epoch))
+                    self.rng.set_state(state["rng"])
+                    if "torch_rng" in state:
+                        torch.set_rng_state(state["torch_rng"])
+                    if self.device.type == "cuda" and "cuda_rng" in state:
+                        torch.cuda.set_rng_state(state["cuda_rng"], self.device)
+                    if self.device.type == "mps" and "mps_rng" in state:
+                        torch.mps.set_rng_state(state["mps_rng"])
+                    if "scaler" in state:
+                        self.scaler.load_state_dict(state["scaler"])
+                    self.best_epoch = state.get("best_epoch", 0)
+                    self.best_val_ndcg = state.get("best_val_ndcg", -np.inf)
+                    self.best_state_dict = state.get("best_state_dict")
+                    patience_counter = state.get("patience_counter", 0)
+                    start_epoch = state["epoch"]
+                else:
+                    start_epoch = self.num_epochs
+            else:
+                self.model.load_state_dict(state)
+                start_epoch = resume_epoch
+                self.scheduler = torch.optim.lr_scheduler.OneCycleLR(
+                    self.optimizer, max_lr=self.learning_rate,
+                    total_steps=max(1, (self.num_epochs - resume_epoch) * steps_per_epoch))
+        run = current_run()
+        own_run = run is None
+        if own_run and start_epoch < self.num_epochs:
+            run = init_run(project=os.getenv("CLEARML_PROJECT", "recsys-btl"),
+                           name=os.getenv("CLEARML_TASK_NAME", f"dygformer-{train_dataset.name}"),
+                           config={"model": self.name, "dataset": train_dataset.name,
+                                   "batch_size": self.batch_size, "num_candidates": self.num_candidates,
+                                   "num_epochs": self.num_epochs, "learning_rate": self.learning_rate,
+                                   "max_input_sequence_length": self.max_input_sequence_length,
+                                   "patch_size": self.patch_size, "num_heads": self.num_heads,
+                                   "channel_embedding_dim": self.channel_embedding_dim,
+                                   "time_feat_dim": self.time_feat_dim, "node_feat_dim": self.node_feat_dim,
+                                   "num_layers": self.num_layers, "dropout": self.dropout,
+                                   "patience": self.patience,
+                                   "device": str(self.device), "seed": self.seed})
+        indices = np.arange(self.train_data.num_interactions)
+        if resume_epoch and "model" in state:
+            indices = state.get("indices", indices)
+        self._train_indices = indices
+        allow_repeats = self.dataset_name == "LastFM"
+        for epoch in range(start_epoch, self.num_epochs):
+            self.model.train()
+            self.model.set_neighbor_sampler(self.train_neighbor_sampler)
+            self.model.edge_raw_features = self.train_edge_raw_features
+            self.rng.shuffle(indices)
+            losses = []
+            seen = None if allow_repeats else np.zeros((self.n_users + 1, self.n_items), dtype=bool)
+            for start in tqdm(range(0, len(indices), self.batch_size), desc=f"Epoch {epoch + 1}/{self.num_epochs}"):
+                ix = indices[start:start + self.batch_size]
+                users = self.train_data.src_node_ids[ix]
+                positive = self.train_data.dst_node_ids[ix]
+                times = self.train_data.node_interact_times[ix]
+                negatives = self._sample_negative_items(users, positive - self.n_users - 1,
+                                                        seen, allow_repeats) + self.n_users + 1
+                width = negatives.shape[1]
+                with torch.autocast("cuda", enabled=self.amp_enabled):
+                    pos_scores = self._scores(users, positive, times)
+                    neg_scores = self._scores(np.repeat(users, width), negatives.ravel(),
+                                              np.repeat(times, width)).reshape(len(ix), width)
+                    loss = F.softplus(neg_scores - pos_scores[:, None]).mean()
+                self.optimizer.zero_grad(set_to_none=True)
+                self.scaler.scale(loss).backward()
+                scale = self.scaler.get_scale()
+                self.scaler.step(self.optimizer)
+                self.scaler.update()
+                if self.scaler.get_scale() >= scale:
+                    self.scheduler.step()
+                losses.append(float(loss.detach()))
+            mean_loss = float(np.mean(losses))
+            report = {"epoch": epoch + 1, "loss": mean_loss}
+            if val_dataset is not None and metrics is not None:
+                predictions = self.predict(val_dataset, max_top_n)
+                users = val_dataset.get_holdout_users()
+                values = metrics(predictions[users], val_dataset.get_holdout_array()[users])
+                report.update({f"val/{key}": float(value) for key, value in values.items()})
+                ndcg = float(values["ndcg@20"])
+                if ndcg > self.best_val_ndcg:
+                    self.best_val_ndcg, self.best_epoch = ndcg, epoch + 1
+                    self.best_state_dict = {k: v.detach().cpu().clone() for k, v in self.model.state_dict().items()}
+                    patience_counter = 0
+                else:
+                    patience_counter += 1
+                report["val/patience"] = patience_counter
+            else:
+                self.best_epoch = epoch + 1
+            report["lr"] = self.optimizer.param_groups[0]["lr"]
+            if run is not None:
+                run.log(report)
+            if checkpoint_path is not None:
+                self.save_checkpoint(checkpoint_path, epoch + 1, patience_counter)
+            if val_dataset is not None and patience_counter >= self.patience:
+                break
+        if self.best_state_dict is not None and val_dataset is not None:
+            self.model.load_state_dict(self.best_state_dict)
+        if own_run and run is not None:
+            run.finish()
+        return self
 
-        self.transformers = nn.ModuleList([
-            TransformerEncoder(attention_dim=self.num_channels * self.channel_embedding_dim, num_heads=self.num_heads, dropout=self.dropout)
-            for _ in range(self.num_layers)
-        ])
+    def save_checkpoint(self, path, epoch=None, patience_counter=0):
+        state = {"model": self.model.state_dict(), "optimizer": self.optimizer.state_dict(),
+                 "scheduler": self.scheduler.state_dict(), "rng": self.rng.get_state(),
+                 "torch_rng": torch.get_rng_state(), "scaler": self.scaler.state_dict(),
+                 "indices": self._train_indices,
+                 "epoch": epoch if epoch is not None else self.best_epoch,
+                 "best_epoch": self.best_epoch, "best_val_ndcg": self.best_val_ndcg,
+                 "best_state_dict": self.best_state_dict,
+                 "patience_counter": patience_counter}
+        if self.device.type == "cuda":
+            state["cuda_rng"] = torch.cuda.get_rng_state(self.device)
+        if self.device.type == "mps":
+            state["mps_rng"] = torch.mps.get_rng_state()
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(f".{path.name}.tmp")
+        torch.save(state, temporary)
+        os.replace(temporary, path)
 
-        self.output_layer = nn.Linear(in_features=self.num_channels * self.channel_embedding_dim, out_features=self.node_feat_dim, bias=True)
+    @torch.no_grad()
+    def predict(self, dataset, top_n, split=None, prediction_cache=None):
+        self.model.eval()
+        predictions = np.zeros((dataset.n_users, top_n), dtype=np.int64)
+        key = ("test", dataset.name) if dataset._split == "test" else (id(dataset), dataset._split)
+        cached = self._evaluation_cache.get(key)
+        if cached is None:
+            parts = [dataset._df_train, dataset._df_val]
+            if dataset._split == "test":
+                parts.append(dataset._df_test)
+            history = pd.concat(parts, ignore_index=True).sort_values("timestamp", kind="mergesort")
+            _, sampler, edges = self._graph(history, cache_bytes=64 * 1024 * 1024 if dataset._split == "val" else 0)
+            by_user = {int(uid): (group.timestamp.to_numpy(np.float64), group.item_id.to_numpy(np.int64))
+                       for uid, group in history.groupby("user_id", sort=False)}
+            cached = (sampler, torch.from_numpy(edges).to(self.device), by_user)
+            self._evaluation_cache[key] = cached
+        sampler, edges, by_user = cached
+        self.model.set_neighbor_sampler(sampler)
+        self.model.edge_raw_features = edges
+        item_nodes = np.arange(self.n_items, dtype=np.int64) + self.n_users + 1
+        for row in tqdm(dataset._holdout_df[["user_id", "timestamp"]].itertuples(index=False),
+                        total=len(dataset._holdout_df), desc=f"Predict {dataset._split}"):
+            user, timestamp = int(row.user_id), float(row.timestamp)
+            prediction_key = (user, timestamp)
+            if prediction_cache is not None and prediction_key in prediction_cache:
+                predictions[user] = prediction_cache[prediction_key]
+                continue
+            scores = torch.empty(self.n_items, dtype=torch.float32, device=self.device)
+            for start in range(0, self.n_items, self.eval_item_batch_size):
+                end = min(start + self.eval_item_batch_size, self.n_items)
+                size = end - start
+                scores[start:end] = self._scores(np.full(size, user + 1, dtype=np.int64),
+                                                 item_nodes[start:end],
+                                                 np.full(size, timestamp, dtype=np.float64)).float()
+            if dataset.name != "LastFM":
+                times, items = by_user[user]
+                seen = items[:np.searchsorted(times, timestamp, side="left")].copy()
+                scores[torch.as_tensor(seen, dtype=torch.long, device=self.device)] = -torch.inf
+            top = torch.topk(scores, k=top_n).indices.cpu().numpy()
+            predictions[user] = top
+            if prediction_cache is not None:
+                prediction_cache[prediction_key] = top
+        return predictions
 
-    def compute_src_dst_node_temporal_embeddings(self, src_node_ids: np.ndarray, dst_node_ids: np.ndarray, node_interact_times: np.ndarray):
-        """
-        compute source and destination node temporal embeddings
-        :param src_node_ids: ndarray, shape (batch_size, )
-        :param dst_node_ids: ndarray, shape (batch_size, )
-        :param node_interact_times: ndarray, shape (batch_size, )
-        :return:
-        """
-        # get the first-hop neighbors of source and destination nodes
-        # three lists to store source nodes' first-hop neighbor ids, edge ids and interaction timestamp information, with batch_size as the list length
-        src_nodes_neighbor_ids_list, src_nodes_edge_ids_list, src_nodes_neighbor_times_list = \
-            self.neighbor_sampler.get_all_first_hop_neighbors(node_ids=src_node_ids, node_interact_times=node_interact_times)
+    def load_checkpoint(self, path):
+        state = torch.load(path, map_location="cpu", weights_only=False)
+        self.model.load_state_dict(state.get("model", state))
+        return self
 
-        # three lists to store destination nodes' first-hop neighbor ids, edge ids and interaction timestamp information, with batch_size as the list length
-        dst_nodes_neighbor_ids_list, dst_nodes_edge_ids_list, dst_nodes_neighbor_times_list = \
-            self.neighbor_sampler.get_all_first_hop_neighbors(node_ids=dst_node_ids, node_interact_times=node_interact_times)
+    def predict_many_test_holdouts(self, datasets, top_n):
+        prediction_cache = {}
+        return [self.predict(dataset, top_n, prediction_cache=prediction_cache) for dataset in datasets]
 
-        # pad the sequences of first-hop neighbors for source and destination nodes
-        # src_padded_nodes_neighbor_ids, ndarray, shape (batch_size, src_max_seq_length)
-        # src_padded_nodes_edge_ids, ndarray, shape (batch_size, src_max_seq_length)
-        # src_padded_nodes_neighbor_times, ndarray, shape (batch_size, src_max_seq_length)
-        src_padded_nodes_neighbor_ids, src_padded_nodes_edge_ids, src_padded_nodes_neighbor_times = \
-            self.pad_sequences(node_ids=src_node_ids, node_interact_times=node_interact_times, nodes_neighbor_ids_list=src_nodes_neighbor_ids_list,
-                               nodes_edge_ids_list=src_nodes_edge_ids_list, nodes_neighbor_times_list=src_nodes_neighbor_times_list,
-                               patch_size=self.patch_size, max_input_sequence_length=self.max_input_sequence_length)
-
-        # dst_padded_nodes_neighbor_ids, ndarray, shape (batch_size, dst_max_seq_length)
-        # dst_padded_nodes_edge_ids, ndarray, shape (batch_size, dst_max_seq_length)
-        # dst_padded_nodes_neighbor_times, ndarray, shape (batch_size, dst_max_seq_length)
-        dst_padded_nodes_neighbor_ids, dst_padded_nodes_edge_ids, dst_padded_nodes_neighbor_times = \
-            self.pad_sequences(node_ids=dst_node_ids, node_interact_times=node_interact_times, nodes_neighbor_ids_list=dst_nodes_neighbor_ids_list,
-                               nodes_edge_ids_list=dst_nodes_edge_ids_list, nodes_neighbor_times_list=dst_nodes_neighbor_times_list,
-                               patch_size=self.patch_size, max_input_sequence_length=self.max_input_sequence_length)
-
-        # src_padded_nodes_neighbor_co_occurrence_features, Tensor, shape (batch_size, src_max_seq_length, neighbor_co_occurrence_feat_dim)
-        # dst_padded_nodes_neighbor_co_occurrence_features, Tensor, shape (batch_size, dst_max_seq_length, neighbor_co_occurrence_feat_dim)
-        src_padded_nodes_neighbor_co_occurrence_features, dst_padded_nodes_neighbor_co_occurrence_features = \
-            self.neighbor_co_occurrence_encoder(src_padded_nodes_neighbor_ids=src_padded_nodes_neighbor_ids,
-                                                dst_padded_nodes_neighbor_ids=dst_padded_nodes_neighbor_ids)
-
-        # get the features of the sequence of source and destination nodes
-        # src_padded_nodes_neighbor_node_raw_features, Tensor, shape (batch_size, src_max_seq_length, node_feat_dim)
-        # src_padded_nodes_edge_raw_features, Tensor, shape (batch_size, src_max_seq_length, edge_feat_dim)
-        # src_padded_nodes_neighbor_time_features, Tensor, shape (batch_size, src_max_seq_length, time_feat_dim)
-        src_padded_nodes_neighbor_node_raw_features, src_padded_nodes_edge_raw_features, src_padded_nodes_neighbor_time_features = \
-            self.get_features(node_interact_times=node_interact_times, padded_nodes_neighbor_ids=src_padded_nodes_neighbor_ids,
-                              padded_nodes_edge_ids=src_padded_nodes_edge_ids, padded_nodes_neighbor_times=src_padded_nodes_neighbor_times, time_encoder=self.time_encoder)
-
-        # dst_padded_nodes_neighbor_node_raw_features, Tensor, shape (batch_size, dst_max_seq_length, node_feat_dim)
-        # dst_padded_nodes_edge_raw_features, Tensor, shape (batch_size, dst_max_seq_length, edge_feat_dim)
-        # dst_padded_nodes_neighbor_time_features, Tensor, shape (batch_size, dst_max_seq_length, time_feat_dim)
-        dst_padded_nodes_neighbor_node_raw_features, dst_padded_nodes_edge_raw_features, dst_padded_nodes_neighbor_time_features = \
-            self.get_features(node_interact_times=node_interact_times, padded_nodes_neighbor_ids=dst_padded_nodes_neighbor_ids,
-                              padded_nodes_edge_ids=dst_padded_nodes_edge_ids, padded_nodes_neighbor_times=dst_padded_nodes_neighbor_times, time_encoder=self.time_encoder)
-
-        # get the patches for source and destination nodes
-        # src_patches_nodes_neighbor_node_raw_features, Tensor, shape (batch_size, src_num_patches, patch_size * node_feat_dim)
-        # src_patches_nodes_edge_raw_features, Tensor, shape (batch_size, src_num_patches, patch_size * edge_feat_dim)
-        # src_patches_nodes_neighbor_time_features, Tensor, shape (batch_size, src_num_patches, patch_size * time_feat_dim)
-        src_patches_nodes_neighbor_node_raw_features, src_patches_nodes_edge_raw_features, \
-        src_patches_nodes_neighbor_time_features, src_patches_nodes_neighbor_co_occurrence_features = \
-            self.get_patches(padded_nodes_neighbor_node_raw_features=src_padded_nodes_neighbor_node_raw_features,
-                             padded_nodes_edge_raw_features=src_padded_nodes_edge_raw_features,
-                             padded_nodes_neighbor_time_features=src_padded_nodes_neighbor_time_features,
-                             padded_nodes_neighbor_co_occurrence_features=src_padded_nodes_neighbor_co_occurrence_features,
-                             patch_size=self.patch_size)
-
-        # dst_patches_nodes_neighbor_node_raw_features, Tensor, shape (batch_size, dst_num_patches, patch_size * node_feat_dim)
-        # dst_patches_nodes_edge_raw_features, Tensor, shape (batch_size, dst_num_patches, patch_size * edge_feat_dim)
-        # dst_patches_nodes_neighbor_time_features, Tensor, shape (batch_size, dst_num_patches, patch_size * time_feat_dim)
-        dst_patches_nodes_neighbor_node_raw_features, dst_patches_nodes_edge_raw_features, \
-        dst_patches_nodes_neighbor_time_features, dst_patches_nodes_neighbor_co_occurrence_features = \
-            self.get_patches(padded_nodes_neighbor_node_raw_features=dst_padded_nodes_neighbor_node_raw_features,
-                             padded_nodes_edge_raw_features=dst_padded_nodes_edge_raw_features,
-                             padded_nodes_neighbor_time_features=dst_padded_nodes_neighbor_time_features,
-                             padded_nodes_neighbor_co_occurrence_features=dst_padded_nodes_neighbor_co_occurrence_features,
-                             patch_size=self.patch_size)
-
-        # align the patch encoding dimension
-        # Tensor, shape (batch_size, src_num_patches, channel_embedding_dim)
-        src_patches_nodes_neighbor_node_raw_features = self.projection_layer['node'](src_patches_nodes_neighbor_node_raw_features)
-        src_patches_nodes_edge_raw_features = self.projection_layer['edge'](src_patches_nodes_edge_raw_features)
-        src_patches_nodes_neighbor_time_features = self.projection_layer['time'](src_patches_nodes_neighbor_time_features)
-        src_patches_nodes_neighbor_co_occurrence_features = self.projection_layer['neighbor_co_occurrence'](src_patches_nodes_neighbor_co_occurrence_features)
-
-        # Tensor, shape (batch_size, dst_num_patches, channel_embedding_dim)
-        dst_patches_nodes_neighbor_node_raw_features = self.projection_layer['node'](dst_patches_nodes_neighbor_node_raw_features)
-        dst_patches_nodes_edge_raw_features = self.projection_layer['edge'](dst_patches_nodes_edge_raw_features)
-        dst_patches_nodes_neighbor_time_features = self.projection_layer['time'](dst_patches_nodes_neighbor_time_features)
-        dst_patches_nodes_neighbor_co_occurrence_features = self.projection_layer['neighbor_co_occurrence'](dst_patches_nodes_neighbor_co_occurrence_features)
-
-        batch_size = len(src_patches_nodes_neighbor_node_raw_features)
-        src_num_patches = src_patches_nodes_neighbor_node_raw_features.shape[1]
-        dst_num_patches = dst_patches_nodes_neighbor_node_raw_features.shape[1]
-
-        # Tensor, shape (batch_size, src_num_patches + dst_num_patches, channel_embedding_dim)
-        patches_nodes_neighbor_node_raw_features = torch.cat([src_patches_nodes_neighbor_node_raw_features, dst_patches_nodes_neighbor_node_raw_features], dim=1)
-        patches_nodes_edge_raw_features = torch.cat([src_patches_nodes_edge_raw_features, dst_patches_nodes_edge_raw_features], dim=1)
-        patches_nodes_neighbor_time_features = torch.cat([src_patches_nodes_neighbor_time_features, dst_patches_nodes_neighbor_time_features], dim=1)
-        patches_nodes_neighbor_co_occurrence_features = torch.cat([src_patches_nodes_neighbor_co_occurrence_features, dst_patches_nodes_neighbor_co_occurrence_features], dim=1)
-
-        patches_data = [patches_nodes_neighbor_node_raw_features, patches_nodes_edge_raw_features,
-                        patches_nodes_neighbor_time_features, patches_nodes_neighbor_co_occurrence_features]
-        # Tensor, shape (batch_size, src_num_patches + dst_num_patches, num_channels, channel_embedding_dim)
-        patches_data = torch.stack(patches_data, dim=2)
-        # Tensor, shape (batch_size, src_num_patches + dst_num_patches, num_channels * channel_embedding_dim)
-        patches_data = patches_data.reshape(batch_size, src_num_patches + dst_num_patches, self.num_channels * self.channel_embedding_dim)
-
-        # Tensor, shape (batch_size, src_num_patches + dst_num_patches, num_channels * channel_embedding_dim)
-        for transformer in self.transformers:
-            patches_data = transformer(patches_data)
-
-        # src_patches_data, Tensor, shape (batch_size, src_num_patches, num_channels * channel_embedding_dim)
-        src_patches_data = patches_data[:, : src_num_patches, :]
-        # dst_patches_data, Tensor, shape (batch_size, dst_num_patches, num_channels * channel_embedding_dim)
-        dst_patches_data = patches_data[:, src_num_patches: src_num_patches + dst_num_patches, :]
-        # src_patches_data, Tensor, shape (batch_size, num_channels * channel_embedding_dim)
-        src_patches_data = torch.mean(src_patches_data, dim=1)
-        # dst_patches_data, Tensor, shape (batch_size, num_channels * channel_embedding_dim)
-        dst_patches_data = torch.mean(dst_patches_data, dim=1)
-
-        # Tensor, shape (batch_size, node_feat_dim)
-        src_node_embeddings = self.output_layer(src_patches_data)
-        # Tensor, shape (batch_size, node_feat_dim)
-        dst_node_embeddings = self.output_layer(dst_patches_data)
-
-        return src_node_embeddings, dst_node_embeddings
-
-    def pad_sequences(self, node_ids: np.ndarray, node_interact_times: np.ndarray, nodes_neighbor_ids_list: list, nodes_edge_ids_list: list,
-                      nodes_neighbor_times_list: list, patch_size: int = 1, max_input_sequence_length: int = 256):
-        """
-        pad the sequences for nodes in node_ids
-        :param node_ids: ndarray, shape (batch_size, )
-        :param node_interact_times: ndarray, shape (batch_size, )
-        :param nodes_neighbor_ids_list: list of ndarrays, each ndarray contains neighbor ids for nodes in node_ids
-        :param nodes_edge_ids_list: list of ndarrays, each ndarray contains edge ids for nodes in node_ids
-        :param nodes_neighbor_times_list: list of ndarrays, each ndarray contains neighbor interaction timestamp for nodes in node_ids
-        :param patch_size: int, patch size
-        :param max_input_sequence_length: int, maximal number of neighbors for each node
-        :return:
-        """
-        assert max_input_sequence_length - 1 > 0, 'Maximal number of neighbors for each node should be greater than 1!'
-        max_seq_length = 0
-        # first cut the sequence of nodes whose number of neighbors is more than max_input_sequence_length - 1 (we need to include the target node in the sequence)
-        for idx in range(len(nodes_neighbor_ids_list)):
-            assert len(nodes_neighbor_ids_list[idx]) == len(nodes_edge_ids_list[idx]) == len(nodes_neighbor_times_list[idx])
-            if len(nodes_neighbor_ids_list[idx]) > max_input_sequence_length - 1:
-                # cut the sequence by taking the most recent max_input_sequence_length interactions
-                nodes_neighbor_ids_list[idx] = nodes_neighbor_ids_list[idx][-(max_input_sequence_length - 1):]
-                nodes_edge_ids_list[idx] = nodes_edge_ids_list[idx][-(max_input_sequence_length - 1):]
-                nodes_neighbor_times_list[idx] = nodes_neighbor_times_list[idx][-(max_input_sequence_length - 1):]
-            if len(nodes_neighbor_ids_list[idx]) > max_seq_length:
-                max_seq_length = len(nodes_neighbor_ids_list[idx])
-
-        # include the target node itself
-        max_seq_length += 1
-        if max_seq_length % patch_size != 0:
-            max_seq_length += (patch_size - max_seq_length % patch_size)
-        assert max_seq_length % patch_size == 0
-
-        # pad the sequences
-        # three ndarrays with shape (batch_size, max_seq_length)
-        padded_nodes_neighbor_ids = np.zeros((len(node_ids), max_seq_length)).astype(np.longlong)
-        padded_nodes_edge_ids = np.zeros((len(node_ids), max_seq_length)).astype(np.longlong)
-        padded_nodes_neighbor_times = np.zeros((len(node_ids), max_seq_length)).astype(np.float32)
-
-        for idx in range(len(node_ids)):
-            padded_nodes_neighbor_ids[idx, 0] = node_ids[idx]
-            padded_nodes_edge_ids[idx, 0] = 0
-            padded_nodes_neighbor_times[idx, 0] = node_interact_times[idx]
-
-            if len(nodes_neighbor_ids_list[idx]) > 0:
-                padded_nodes_neighbor_ids[idx, 1: len(nodes_neighbor_ids_list[idx]) + 1] = nodes_neighbor_ids_list[idx]
-                padded_nodes_edge_ids[idx, 1: len(nodes_edge_ids_list[idx]) + 1] = nodes_edge_ids_list[idx]
-                padded_nodes_neighbor_times[idx, 1: len(nodes_neighbor_times_list[idx]) + 1] = nodes_neighbor_times_list[idx]
-
-        # three ndarrays with shape (batch_size, max_seq_length)
-        return padded_nodes_neighbor_ids, padded_nodes_edge_ids, padded_nodes_neighbor_times
-
-    def get_features(self, node_interact_times: np.ndarray, padded_nodes_neighbor_ids: np.ndarray, padded_nodes_edge_ids: np.ndarray,
-                     padded_nodes_neighbor_times: np.ndarray, time_encoder: TimeEncoder):
-        """
-        get node, edge and time features
-        :param node_interact_times: ndarray, shape (batch_size, )
-        :param padded_nodes_neighbor_ids: ndarray, shape (batch_size, max_seq_length)
-        :param padded_nodes_edge_ids: ndarray, shape (batch_size, max_seq_length)
-        :param padded_nodes_neighbor_times: ndarray, shape (batch_size, max_seq_length)
-        :param time_encoder: TimeEncoder, time encoder
-        :return:
-        """
-        # Tensor, shape (batch_size, max_seq_length, node_feat_dim)
-        padded_nodes_neighbor_node_raw_features = self.node_raw_features[torch.as_tensor(padded_nodes_neighbor_ids, device=self.device)]
-        # Tensor, shape (batch_size, max_seq_length, edge_feat_dim)
-        padded_nodes_edge_raw_features = self.edge_raw_features[torch.as_tensor(padded_nodes_edge_ids, device=self.device)]
-        # Tensor, shape (batch_size, max_seq_length, time_feat_dim)
-        padded_nodes_neighbor_time_features = time_encoder(timestamps=torch.from_numpy(node_interact_times[:, np.newaxis] - padded_nodes_neighbor_times).float().to(self.device))
-
-        # ndarray, set the time features to all zeros for the padded timestamp
-        padded_nodes_neighbor_time_features[torch.as_tensor(padded_nodes_neighbor_ids == 0, device=self.device)] = 0.0
-
-        return padded_nodes_neighbor_node_raw_features, padded_nodes_edge_raw_features, padded_nodes_neighbor_time_features
-
-    def get_patches(self, padded_nodes_neighbor_node_raw_features: torch.Tensor, padded_nodes_edge_raw_features: torch.Tensor,
-                    padded_nodes_neighbor_time_features: torch.Tensor, padded_nodes_neighbor_co_occurrence_features: torch.Tensor = None, patch_size: int = 1):
-        """
-        get the sequence of patches for nodes
-        :param padded_nodes_neighbor_node_raw_features: Tensor, shape (batch_size, max_seq_length, node_feat_dim)
-        :param padded_nodes_edge_raw_features: Tensor, shape (batch_size, max_seq_length, edge_feat_dim)
-        :param padded_nodes_neighbor_time_features: Tensor, shape (batch_size, max_seq_length, time_feat_dim)
-        :param padded_nodes_neighbor_co_occurrence_features: Tensor, shape (batch_size, max_seq_length, neighbor_co_occurrence_feat_dim)
-        :param patch_size: int, patch size
-        :return:
-        """
-        assert padded_nodes_neighbor_node_raw_features.shape[1] % patch_size == 0
-        num_patches = padded_nodes_neighbor_node_raw_features.shape[1] // patch_size
-
-        # list of Tensors with shape (num_patches, ), each Tensor with shape (batch_size, patch_size, node_feat_dim)
-        patches_nodes_neighbor_node_raw_features, patches_nodes_edge_raw_features, \
-        patches_nodes_neighbor_time_features, patches_nodes_neighbor_co_occurrence_features = [], [], [], []
-
-        for patch_id in range(num_patches):
-            start_idx = patch_id * patch_size
-            end_idx = patch_id * patch_size + patch_size
-            patches_nodes_neighbor_node_raw_features.append(padded_nodes_neighbor_node_raw_features[:, start_idx: end_idx, :])
-            patches_nodes_edge_raw_features.append(padded_nodes_edge_raw_features[:, start_idx: end_idx, :])
-            patches_nodes_neighbor_time_features.append(padded_nodes_neighbor_time_features[:, start_idx: end_idx, :])
-            patches_nodes_neighbor_co_occurrence_features.append(padded_nodes_neighbor_co_occurrence_features[:, start_idx: end_idx, :])
-
-        batch_size = len(padded_nodes_neighbor_node_raw_features)
-        # Tensor, shape (batch_size, num_patches, patch_size * node_feat_dim)
-        patches_nodes_neighbor_node_raw_features = torch.stack(patches_nodes_neighbor_node_raw_features, dim=1).reshape(batch_size, num_patches, patch_size * self.node_feat_dim)
-        # Tensor, shape (batch_size, num_patches, patch_size * edge_feat_dim)
-        patches_nodes_edge_raw_features = torch.stack(patches_nodes_edge_raw_features, dim=1).reshape(batch_size, num_patches, patch_size * self.edge_feat_dim)
-        # Tensor, shape (batch_size, num_patches, patch_size * time_feat_dim)
-        patches_nodes_neighbor_time_features = torch.stack(patches_nodes_neighbor_time_features, dim=1).reshape(batch_size, num_patches, patch_size * self.time_feat_dim)
-
-        patches_nodes_neighbor_co_occurrence_features = torch.stack(patches_nodes_neighbor_co_occurrence_features, dim=1).reshape(batch_size, num_patches, patch_size * self.neighbor_co_occurrence_feat_dim)
-
-        return patches_nodes_neighbor_node_raw_features, patches_nodes_edge_raw_features, patches_nodes_neighbor_time_features, patches_nodes_neighbor_co_occurrence_features
-
-    def set_neighbor_sampler(self, neighbor_sampler: NeighborSampler):
-        """
-        set neighbor sampler to neighbor_sampler and reset the random state (for reproducing the results for uniform and time_interval_aware sampling)
-        :param neighbor_sampler: NeighborSampler, neighbor sampler
-        :return:
-        """
-        self.neighbor_sampler = neighbor_sampler
-        if self.neighbor_sampler.sample_neighbor_strategy in ['uniform', 'time_interval_aware']:
-            assert self.neighbor_sampler.seed is not None
-            self.neighbor_sampler.reset_random_state()
-
-
-class NeighborCooccurrenceEncoder(nn.Module):
-
-    def __init__(self, neighbor_co_occurrence_feat_dim: int, device: str = 'cpu'):
-        """
-        Neighbor co-occurrence encoder.
-        :param neighbor_co_occurrence_feat_dim: int, dimension of neighbor co-occurrence features (encodings)
-        :param device: str, device
-        """
-        super(NeighborCooccurrenceEncoder, self).__init__()
-        self.neighbor_co_occurrence_feat_dim = neighbor_co_occurrence_feat_dim
-        self.device = device
-
-        self.neighbor_co_occurrence_encode_layer = nn.Sequential(
-            nn.Linear(in_features=1, out_features=self.neighbor_co_occurrence_feat_dim),
-            nn.ReLU(),
-            nn.Linear(in_features=self.neighbor_co_occurrence_feat_dim, out_features=self.neighbor_co_occurrence_feat_dim))
-
-    def count_nodes_appearances(self, src_padded_nodes_neighbor_ids: np.ndarray, dst_padded_nodes_neighbor_ids: np.ndarray):
-        """
-        count the appearances of nodes in the sequences of source and destination nodes
-        :param src_padded_nodes_neighbor_ids: ndarray, shape (batch_size, src_max_seq_length)
-        :param dst_padded_nodes_neighbor_ids:: ndarray, shape (batch_size, dst_max_seq_length)
-        :return:
-        """
-        # two lists to store the appearances of source and destination nodes
-        src_padded_nodes_appearances, dst_padded_nodes_appearances = [], []
-        # src_padded_node_neighbor_ids, ndarray, shape (src_max_seq_length, )
-        # dst_padded_node_neighbor_ids, ndarray, shape (dst_max_seq_length, )
-        for src_padded_node_neighbor_ids, dst_padded_node_neighbor_ids in zip(src_padded_nodes_neighbor_ids, dst_padded_nodes_neighbor_ids):
-
-            # src_unique_keys, ndarray, shape (num_src_unique_keys, )
-            # src_inverse_indices, ndarray, shape (src_max_seq_length, )
-            # src_counts, ndarray, shape (num_src_unique_keys, )
-            # we can use src_unique_keys[src_inverse_indices] to reconstruct the original input, and use src_counts[src_inverse_indices] to get counts of the original input
-            src_unique_keys, src_inverse_indices, src_counts = np.unique(src_padded_node_neighbor_ids, return_inverse=True, return_counts=True)
-            # Tensor, shape (src_max_seq_length, )
-            src_padded_node_neighbor_counts_in_src = torch.from_numpy(src_counts[src_inverse_indices]).float().to(self.device)
-            # dictionary, store the mapping relation from unique neighbor id to its appearances for the source node
-            src_mapping_dict = dict(zip(src_unique_keys, src_counts))
-
-            # dst_unique_keys, ndarray, shape (num_dst_unique_keys, )
-            # dst_inverse_indices, ndarray, shape (dst_max_seq_length, )
-            # dst_counts, ndarray, shape (num_dst_unique_keys, )
-            # we can use dst_unique_keys[dst_inverse_indices] to reconstruct the original input, and use dst_counts[dst_inverse_indices] to get counts of the original input
-            dst_unique_keys, dst_inverse_indices, dst_counts = np.unique(dst_padded_node_neighbor_ids, return_inverse=True, return_counts=True)
-            # Tensor, shape (dst_max_seq_length, )
-            dst_padded_node_neighbor_counts_in_dst = torch.from_numpy(dst_counts[dst_inverse_indices]).float().to(self.device)
-            # dictionary, store the mapping relation from unique neighbor id to its appearances for the destination node
-            dst_mapping_dict = dict(zip(dst_unique_keys, dst_counts))
-
-            # we need to use copy() to avoid the modification of src_padded_node_neighbor_ids
-            # Tensor, shape (src_max_seq_length, )
-            src_padded_node_neighbor_counts_in_dst = torch.from_numpy(src_padded_node_neighbor_ids.copy()).apply_(lambda neighbor_id: dst_mapping_dict.get(neighbor_id, 0.0)).float().to(self.device)
-            # Tensor, shape (src_max_seq_length, 2)
-            src_padded_nodes_appearances.append(torch.stack([src_padded_node_neighbor_counts_in_src, src_padded_node_neighbor_counts_in_dst], dim=1))
-
-            # we need to use copy() to avoid the modification of dst_padded_node_neighbor_ids
-            # Tensor, shape (dst_max_seq_length, )
-            dst_padded_node_neighbor_counts_in_src = torch.from_numpy(dst_padded_node_neighbor_ids.copy()).apply_(lambda neighbor_id: src_mapping_dict.get(neighbor_id, 0.0)).float().to(self.device)
-            # Tensor, shape (dst_max_seq_length, 2)
-            dst_padded_nodes_appearances.append(torch.stack([dst_padded_node_neighbor_counts_in_src, dst_padded_node_neighbor_counts_in_dst], dim=1))
-
-        # Tensor, shape (batch_size, src_max_seq_length, 2)
-        src_padded_nodes_appearances = torch.stack(src_padded_nodes_appearances, dim=0)
-        # Tensor, shape (batch_size, dst_max_seq_length, 2)
-        dst_padded_nodes_appearances = torch.stack(dst_padded_nodes_appearances, dim=0)
-
-        # set the appearances of the padded node (with zero index) to zeros
-        # Tensor, shape (batch_size, src_max_seq_length, 2)
-        src_padded_nodes_appearances[torch.as_tensor(src_padded_nodes_neighbor_ids == 0, device=self.device)] = 0.0
-        # Tensor, shape (batch_size, dst_max_seq_length, 2)
-        dst_padded_nodes_appearances[torch.as_tensor(dst_padded_nodes_neighbor_ids == 0, device=self.device)] = 0.0
-
-        return src_padded_nodes_appearances, dst_padded_nodes_appearances
-
-    def forward(self, src_padded_nodes_neighbor_ids: np.ndarray, dst_padded_nodes_neighbor_ids: np.ndarray):
-        """
-        compute the neighbor co-occurrence features of nodes in src_padded_nodes_neighbor_ids and dst_padded_nodes_neighbor_ids
-        :param src_padded_nodes_neighbor_ids: ndarray, shape (batch_size, src_max_seq_length)
-        :param dst_padded_nodes_neighbor_ids:: ndarray, shape (batch_size, dst_max_seq_length)
-        :return:
-        """
-        # src_padded_nodes_appearances, Tensor, shape (batch_size, src_max_seq_length, 2)
-        # dst_padded_nodes_appearances, Tensor, shape (batch_size, dst_max_seq_length, 2)
-        src_padded_nodes_appearances, dst_padded_nodes_appearances = self.count_nodes_appearances(src_padded_nodes_neighbor_ids=src_padded_nodes_neighbor_ids,
-                                                                                                  dst_padded_nodes_neighbor_ids=dst_padded_nodes_neighbor_ids)
-
-        # sum the neighbor co-occurrence features in the sequence of source and destination nodes
-        # Tensor, shape (batch_size, src_max_seq_length, neighbor_co_occurrence_feat_dim)
-        src_padded_nodes_neighbor_co_occurrence_features = self.neighbor_co_occurrence_encode_layer(src_padded_nodes_appearances.unsqueeze(dim=-1)).sum(dim=2)
-        # Tensor, shape (batch_size, dst_max_seq_length, neighbor_co_occurrence_feat_dim)
-        dst_padded_nodes_neighbor_co_occurrence_features = self.neighbor_co_occurrence_encode_layer(dst_padded_nodes_appearances.unsqueeze(dim=-1)).sum(dim=2)
-
-        # src_padded_nodes_neighbor_co_occurrence_features, Tensor, shape (batch_size, src_max_seq_length, neighbor_co_occurrence_feat_dim)
-        # dst_padded_nodes_neighbor_co_occurrence_features, Tensor, shape (batch_size, dst_max_seq_length, neighbor_co_occurrence_feat_dim)
-        return src_padded_nodes_neighbor_co_occurrence_features, dst_padded_nodes_neighbor_co_occurrence_features
-
-
-class TransformerEncoder(nn.Module):
-
-    def __init__(self, attention_dim: int, num_heads: int, dropout: float = 0.1):
-        """
-        Transformer encoder.
-        :param attention_dim: int, dimension of the attention vector
-        :param num_heads: int, number of attention heads
-        :param dropout: float, dropout rate
-        """
-        super(TransformerEncoder, self).__init__()
-        # use the MultiheadAttention implemented by PyTorch
-        self.multi_head_attention = MultiheadAttention(embed_dim=attention_dim, num_heads=num_heads, dropout=dropout)
-
-        self.dropout = nn.Dropout(dropout)
-
-        self.linear_layers = nn.ModuleList([
-            nn.Linear(in_features=attention_dim, out_features=4 * attention_dim),
-            nn.Linear(in_features=4 * attention_dim, out_features=attention_dim)
-        ])
-        self.norm_layers = nn.ModuleList([
-            nn.LayerNorm(attention_dim),
-            nn.LayerNorm(attention_dim)
-        ])
-
-    def forward(self, inputs: torch.Tensor):
-        """
-        encode the inputs by Transformer encoder
-        :param inputs: Tensor, shape (batch_size, num_patches, self.attention_dim)
-        :return:
-        """
-        # note that the MultiheadAttention module accept input data with shape (seq_length, batch_size, input_dim), so we need to transpose the input
-        # Tensor, shape (num_patches, batch_size, self.attention_dim)
-        transposed_inputs = inputs.transpose(0, 1)
-        # Tensor, shape (batch_size, num_patches, self.attention_dim)
-        transposed_inputs = self.norm_layers[0](transposed_inputs)
-        # Tensor, shape (batch_size, num_patches, self.attention_dim)
-        hidden_states = self.multi_head_attention(query=transposed_inputs, key=transposed_inputs, value=transposed_inputs)[0].transpose(0, 1)
-        # Tensor, shape (batch_size, num_patches, self.attention_dim)
-        outputs = inputs + self.dropout(hidden_states)
-        # Tensor, shape (batch_size, num_patches, self.attention_dim)
-        hidden_states = self.linear_layers[1](self.dropout(F.gelu(self.linear_layers[0](self.norm_layers[1](outputs)))))
-        # Tensor, shape (batch_size, num_patches, self.attention_dim)
-        outputs = outputs + self.dropout(hidden_states)
-        return outputs
+    def suggest_additional_params(self):
+        return {"num_epochs": int(self.best_epoch)}
