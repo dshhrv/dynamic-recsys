@@ -9,7 +9,7 @@ from temporal_shared.sampler import NeighborSampler
 
 
 class DyGFormer(nn.Module):
-    def __init__(self, node_raw_features: np.ndarray, edge_raw_features: np.ndarray, neighbor_sampler: NeighborSampler,
+    def __init__(self, node_raw_features: np.ndarray, neighbor_sampler: NeighborSampler,
                  time_feat_dim: int, channel_embedding_dim: int, patch_size: int = 1, num_layers: int = 2, num_heads: int = 2,
                  dropout: float = 0.1, max_input_sequence_length: int = 512, device: str = 'mps'):
         super(DyGFormer, self).__init__()
@@ -17,7 +17,6 @@ class DyGFormer(nn.Module):
         self.node_raw_features = nn.Parameter(torch.from_numpy(node_raw_features.astype(np.float32)).to(device))
         self.neighbor_sampler = neighbor_sampler
         self.node_feat_dim = self.node_raw_features.shape[1]
-        self.edge_feat_dim = self.edge_raw_features.shape[1]
         self.time_feat_dim = time_feat_dim
         self.channel_embedding_dim = channel_embedding_dim
         self.patch_size = patch_size

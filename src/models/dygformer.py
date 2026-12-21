@@ -130,6 +130,7 @@ class DyGFormerModel(BaseModel):
                 if resume_epoch < self.num_epochs:
                     self.optimizer.load_state_dict(state["optimizer"])
                     self.scheduler.load_state_dict(state["scheduler"])
+                    self.rng.set_state(state["rng"])
                     if "torch_rng" in state:
                         torch.set_rng_state(state["torch_rng"])
                     if self.device.type == "cuda" and "cuda_rng" in state:
