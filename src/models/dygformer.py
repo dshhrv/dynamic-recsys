@@ -129,13 +129,7 @@ class DyGFormerModel(BaseModel):
                 self.model.load_state_dict(weights)
                 if resume_epoch < self.num_epochs:
                     self.optimizer.load_state_dict(state["optimizer"])
-                    if "total_steps" in state["scheduler"]:
-                        self.scheduler.load_state_dict(state["scheduler"])
-                    else:
-                        self.scheduler = torch.optim.lr_scheduler.OneCycleLR(
-                            self.optimizer, max_lr=self.learning_rate,
-                            total_steps=max(1, (self.num_epochs - state["epoch"]) * steps_per_epoch))
-                    self.rng.set_state(state["rng"])
+                    self.scheduler.load_state_dict(state["scheduler"])
                     if "torch_rng" in state:
                         torch.set_rng_state(state["torch_rng"])
                     if self.device.type == "cuda" and "cuda_rng" in state:
