@@ -110,7 +110,6 @@ class DyGFormerModel(BaseModel):
         if init_checkpoint_path is not None:
             initial = torch.load(init_checkpoint_path, map_location="cpu", weights_only=False)
             self.model.load_state_dict(initial.get("best_state_dict") or initial.get("model", initial))
-        self.train_edge_raw_features = self.model.edge_raw_features
         self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=self.learning_rate, weight_decay=1e-2)
         steps_per_epoch = (self.train_data.num_interactions + self.batch_size - 1) // self.batch_size
         self.scheduler = torch.optim.lr_scheduler.OneCycleLR(
@@ -180,7 +179,6 @@ class DyGFormerModel(BaseModel):
         for epoch in range(start_epoch, self.num_epochs):
             self.model.train()
             self.model.set_neighbor_sampler(self.train_neighbor_sampler)
-            self.model.edge_raw_features = self.train_edge_raw_features
             self.rng.shuffle(indices)
             losses = []
             for start in tqdm(range(0, len(indices), self.batch_size), desc=f"Epoch {epoch + 1}/{self.num_epochs}"):

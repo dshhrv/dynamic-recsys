@@ -87,6 +87,19 @@ class DyGFormer(nn.Module):
         batch_size = len(src_patches_nodes_neighbor_node_raw_features)
         src_num_patches = src_patches_nodes_neighbor_node_raw_features.shape[1]
         dst_num_patches = dst_patches_nodes_neighbor_node_raw_features.shape[1]
+        src_patch_mask = torch.as_tensor(
+            src_padded_nodes_neighbor_ids != 0,
+            device=self.device
+        ).reshape(batch_size, src_num_patches, self.patch_size).any(dim=-1)
+
+        dst_patch_mask = torch.as_tensor(
+            dst_padded_nodes_neighbor_ids != 0,
+            device=self.device
+        ).reshape(batch_size, dst_num_patches, self.patch_size).any(dim=-1)
+
+        patches_padding_mask = ~torch.cat(
+            [src_patch_mask, dst_patch_mask], dim=1
+        )
         patches_nodes_neighbor_node_raw_features = torch.cat([src_patches_nodes_neighbor_node_raw_features, dst_patches_nodes_neighbor_node_raw_features], dim=1)
         patches_nodes_neighbor_time_features = torch.cat([src_patches_nodes_neighbor_time_features, dst_patches_nodes_neighbor_time_features], dim=1)
         patches_nodes_neighbor_co_occurrence_features = torch.cat([src_patches_nodes_neighbor_co_occurrence_features, dst_patches_nodes_neighbor_co_occurrence_features], dim=1)
@@ -97,11 +110,25 @@ class DyGFormer(nn.Module):
         patches_data = patches_data.reshape(batch_size, src_num_patches + dst_num_patches, self.num_channels * self.channel_embedding_dim)
 
         for transformer in self.transformers:
-            patches_data = transformer(patches_data)
-        src_patches_data = patches_data[:, : src_num_patches, :]
-        dst_patches_data = patches_data[:, src_num_patches: src_num_patches + dst_num_patches, :]
-        src_patches_data = torch.mean(src_patches_data, dim=1)
-        dst_patches_data = torch.mean(dst_patches_data, dim=1)
+            patches_data = transformer(
+                patches_data,
+                key_padding_mask=patches_padding_mask
+            )
+        src_patches_data = patches_data[:, :src_num_patches, :]
+        dst_patches_data = patches_data[:, src_num_patches:src_num_patches + dst_num_patches, :]
+
+        src_mask = src_patch_mask.unsqueeze(-1).to(src_patches_data.dtype)
+        dst_mask = dst_patch_mask.unsqueeze(-1).to(dst_patches_data.dtype)
+
+        src_patches_data = (
+            (src_patches_data * src_mask).sum(dim=1)
+            / src_mask.sum(dim=1).clamp_min(1.0)
+        )
+
+        dst_patches_data = (
+            (dst_patches_data * dst_mask).sum(dim=1)
+            / dst_mask.sum(dim=1).clamp_min(1.0)
+        )
         src_node_embeddings = self.output_layer(src_patches_data)
         dst_node_embeddings = self.output_layer(dst_patches_data)
 
@@ -228,11 +255,13 @@ class TransformerEncoder(nn.Module):
             nn.LayerNorm(attention_dim)
         ])
 
-    def forward(self, inputs: torch.Tensor):
+    def forward(self, inputs: torch.Tensor, key_padding_mask=None):
         transposed_inputs = inputs.transpose(0, 1)
         transposed_inputs = self.norm_layers[0](transposed_inputs)
-        hidden_states = self.multi_head_attention(query=transposed_inputs, key=transposed_inputs, value=transposed_inputs)[0].transpose(0, 1)
-        outputs = inputs + self.dropout(hidden_states)
-        hidden_states = self.linear_layers[1](self.dropout(F.gelu(self.linear_layers[0](self.norm_layers[1](outputs)))))
-        outputs = outputs + self.dropout(hidden_states)
-        return outputs
+        hidden_states = self.multi_head_attention(
+            query=transposed_inputs,
+            key=transposed_inputs,
+            value=transposed_inputs,
+            key_padding_mask=key_padding_mask,
+            need_weights=False
+        )[0].transpose(0, 1)
