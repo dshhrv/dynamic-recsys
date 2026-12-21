@@ -18,7 +18,7 @@ class DyGFormerModel(BaseModel):
     def __init__(self, name="dygformer", time_feat_dim=32, channel_embedding_dim=32,
                  patch_size=1, num_layers=2, num_heads=2, dropout=0.1,
                  max_input_sequence_length=32, learning_rate=1e-4, batch_size=16,
-                 num_epochs=10, device="cpu", seed=0, node_feat_dim=64,
+                 num_epochs=10, device="mps", seed=0, node_feat_dim=64,
                  edge_feat_dim=1, eval_item_batch_size=64, num_candidates=8,
                  amp=False, patience=5):
         super().__init__(name)
@@ -67,7 +67,6 @@ class DyGFormerModel(BaseModel):
         while collisions.any():
             sampled[collisions] = self.rng.randint(0, self.n_items, size=int(collisions.sum()))
             collisions = (sampled == positive_item_ids[:, None]) | seen_items_mask[users[:, None], sampled]
-        seen_items_mask[users, positive_item_ids] = True
         return sampled
 
     def _graph(self, frame, cache_bytes=0):
@@ -83,9 +82,8 @@ class DyGFormerModel(BaseModel):
                                        preserve_timestamp_precision=True,
                                        max_node_id=self.n_users + self.n_items,
                                        cache_max_bytes=cache_bytes)
-        edges = np.zeros((len(frame) + 1, self.edge_feat_dim), dtype=np.float32)
-        edges[1:, 0] = 1
-        return data, sampler, edges
+
+        return data, sampler
 
     def _scores(self, users, items, times):
         src, dst = self.model.compute_src_dst_node_temporal_embeddings(users, items, times)
@@ -99,10 +97,10 @@ class DyGFormerModel(BaseModel):
         self.rng = np.random.RandomState(self.seed)
         torch.manual_seed(self.seed)
         frame = train_dataset._df
-        self.train_data, self.train_neighbor_sampler, edges = self._graph(frame)
+        self.train_data, self.train_neighbor_sampler = self._graph(frame)
         nodes = self.rng.normal(size=(self.n_users + self.n_items + 1, self.node_feat_dim)).astype(np.float32)
         nodes[0] = 0
-        self.model = DyGFormer(nodes, edges, self.train_neighbor_sampler,
+        self.model = DyGFormer(nodes, self.train_neighbor_sampler,
                                time_feat_dim=self.time_feat_dim,
                                channel_embedding_dim=self.channel_embedding_dim,
                                patch_size=self.patch_size, num_layers=self.num_layers,
@@ -179,13 +177,17 @@ class DyGFormerModel(BaseModel):
             indices = state.get("indices", indices)
         self._train_indices = indices
         allow_repeats = self.dataset_name == "LastFM"
+        seen = None
+        if not allow_repeats:
+            seen = np.zeros((self.n_users + 1, self.n_items), dtype=bool)
+            seen[self.train_data.src_node_ids, self.train_data.dst_node_ids - self.n_users - 1] = True
+
         for epoch in range(start_epoch, self.num_epochs):
             self.model.train()
             self.model.set_neighbor_sampler(self.train_neighbor_sampler)
             self.model.edge_raw_features = self.train_edge_raw_features
             self.rng.shuffle(indices)
             losses = []
-            seen = None if allow_repeats else np.zeros((self.n_users + 1, self.n_items), dtype=bool)
             for start in tqdm(range(0, len(indices), self.batch_size), desc=f"Epoch {epoch + 1}/{self.num_epochs}"):
                 ix = indices[start:start + self.batch_size]
                 users = self.train_data.src_node_ids[ix]
@@ -267,14 +269,13 @@ class DyGFormerModel(BaseModel):
             if dataset._split == "test":
                 parts.append(dataset._df_test)
             history = pd.concat(parts, ignore_index=True).sort_values("timestamp", kind="mergesort")
-            _, sampler, edges = self._graph(history, cache_bytes=64 * 1024 * 1024 if dataset._split == "val" else 0)
+            _, sampler = self._graph(history, cache_bytes=64 * 1024 * 1024 if dataset._split == "val" else 0)
             by_user = {int(uid): (group.timestamp.to_numpy(np.float64), group.item_id.to_numpy(np.int64))
                        for uid, group in history.groupby("user_id", sort=False)}
-            cached = (sampler, torch.from_numpy(edges).to(self.device), by_user)
+            cached = (sampler, by_user)
             self._evaluation_cache[key] = cached
-        sampler, edges, by_user = cached
+        sampler, by_user = cached
         self.model.set_neighbor_sampler(sampler)
-        self.model.edge_raw_features = edges
         item_nodes = np.arange(self.n_items, dtype=np.int64) + self.n_users + 1
         for row in tqdm(dataset._holdout_df[["user_id", "timestamp"]].itertuples(index=False),
                         total=len(dataset._holdout_df), desc=f"Predict {dataset._split}"):
