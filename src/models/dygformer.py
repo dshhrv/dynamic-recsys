@@ -62,12 +62,19 @@ class DyGFormerModel(BaseModel):
         if allow_repeats:
             sampled = self.rng.randint(0, self.n_items - 1, size=shape)
             return sampled + (sampled >= positive_item_ids[:, None])
-        sampled = self.rng.randint(0, self.n_items, size=shape)
-        collisions = (sampled == positive_item_ids[:, None]) | seen_items_mask[users[:, None], sampled]
-        while collisions.any():
-            sampled[collisions] = self.rng.randint(0, self.n_items, size=int(collisions.sum()))
-            collisions = (sampled == positive_item_ids[:, None]) | seen_items_mask[users[:, None], sampled]
-        return sampled
+        result = np.empty(shape, dtype=np.int64)
+        for row, (user, positive) in enumerate(zip(users, positive_item_ids)):
+            excluded = seen_items_mask[user].copy()
+            excluded[positive] = True
+            available = np.flatnonzero(~excluded)
+
+            result[row] = self.rng.choice(
+                available,
+                size=self.num_candidates,
+                replace=False
+            )
+            seen_items_mask[user, positive] = True
+        return result
 
     def _graph(self, frame, cache_bytes=0):
         frame = frame.sort_values("timestamp", kind="mergesort").reset_index(drop=True)
@@ -173,21 +180,22 @@ class DyGFormerModel(BaseModel):
         allow_repeats = self.dataset_name == "LastFM"
         seen = None
         if not allow_repeats:
-            seen = np.zeros((self.n_users + 1, self.n_items), dtype=bool)
-            seen[self.train_data.src_node_ids, self.train_data.dst_node_ids - self.n_users - 1] = True
-
+            seen = np.zeros((self.n_users, self.n_items), dtype=bool)
         for epoch in range(start_epoch, self.num_epochs):
             self.model.train()
             self.model.set_neighbor_sampler(self.train_neighbor_sampler)
-            self.rng.shuffle(indices)
             losses = []
             for start in tqdm(range(0, len(indices), self.batch_size), desc=f"Epoch {epoch + 1}/{self.num_epochs}"):
                 ix = indices[start:start + self.batch_size]
                 users = self.train_data.src_node_ids[ix]
                 positive = self.train_data.dst_node_ids[ix]
                 times = self.train_data.node_interact_times[ix]
-                negatives = self._sample_negative_items(users, positive - self.n_users - 1,
-                                                        seen, allow_repeats) + self.n_users + 1
+                negatives = self._sample_negative_items(
+                        users,
+                        positive - self.n_users - 1,
+                        seen,
+                        allow_repeats
+                ) + self.n_users + 1
                 width = negatives.shape[1]
                 with torch.autocast("cuda", enabled=self.amp_enabled):
                     pos_scores = self._scores(users, positive, times)

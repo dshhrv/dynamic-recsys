@@ -14,7 +14,10 @@ class DyGFormer(nn.Module):
                  dropout: float = 0.1, max_input_sequence_length: int = 512, device: str = 'mps'):
         super(DyGFormer, self).__init__()
 
-        self.node_raw_features = nn.Parameter(torch.from_numpy(node_raw_features.astype(np.float32)).to(device))
+        self.register_buffer(
+            "node_raw_features",
+            torch.from_numpy(node_raw_features.astype(np.float32)).to(device)
+        )
         self.neighbor_sampler = neighbor_sampler
         self.node_feat_dim = self.node_raw_features.shape[1]
         self.time_feat_dim = time_feat_dim
